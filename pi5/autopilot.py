@@ -1,7 +1,7 @@
 """Phase 2/3-ready autonomous AI controller interface for Waste Drone Boat.
 
 Subclasses implement :meth:`AutopilotController.step` using camera frames and EV3
-telemetry to emit drive, conveyor, and 0/180 deg camera commands when the
+telemetry to emit drive and conveyor commands when the
 operator toggles the HUD mode from MANUAL to AUTO.
 """
 
@@ -20,7 +20,6 @@ class AutoCommand:
     yaw_rate: float = 0.0
     conveyor: int = 0
     conveyor_speed: float = 0.85
-    pan_deg: float = 0.0
     fsm_state: str = "STANDBY"
     status_text: str = "No AI model loaded"
 
@@ -80,7 +79,6 @@ class StandbyAutopilot(AutopilotController):
             throttle=0.0,
             yaw_rate=0.0,
             conveyor=0,
-            pan_deg=0.0,
             fsm_state="STANDBY",
             status_text="Awaiting AI model",
         )

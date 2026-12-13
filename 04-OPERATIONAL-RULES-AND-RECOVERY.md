@@ -11,8 +11,8 @@
 Without GPS or an absolute magnetometer compass, a naive straight-line patrol traps the boat bouncing back and forth in the same cove or causes it to drift outside Wi-Fi range. The `SEARCH` state combines **Gyro Bounce-and-Sweep**, **Asymmetric Shore Bounce**, **Corner-Escape**, and a **Wi-Fi RSSI Soft Geofence**.
 
 ### A. Gyro Bounce-and-Sweep Patrol
-- **Cruise Leg (`8.0 s`):** Hold current EV3 Gyro target heading (`throttle = 0.35`, `conveyor = OFF`, camera turret `pan_deg = 0°`).
-- **Visual Scan Pause (`~2.5 s`):** Every `8.0 s` of clear cruising without a locked target, slow to `throttle = 0.10` and perform a gentle **`±35°` hull Gyro yaw sweep** (`pan_deg` stays fixed at `0°` Front) to widen horizontal discovery without wasting battery on full spins.
+- **Cruise Leg (`8.0 s`):** Hold current EV3 Gyro target heading (`throttle = 0.35`, `conveyor = OFF`).
+- **Visual Scan Pause (`~2.5 s`):** Every `8.0 s` of clear cruising without a locked target, slow to `throttle = 0.10` and perform a gentle **`±35°` hull Gyro yaw sweep** to widen horizontal discovery without wasting battery on full spins.
 - **Asymmetric Shore Bounce:** Whenever `AVOID_SHORE` triggers, instead of a $180^\circ$ U-turn, turn **`105°–135°`** toward whichever side has higher open-water ratio ($\bar{w}_L$ vs. $\bar{w}_R$). Because the bounce angle is non-supplementary, the catamaran traces a non-repeating billiard coverage pattern across lakes and rectangular pools.
 
 ### B. Corner-Escape Maneuver
@@ -45,32 +45,30 @@ A single forward monocular camera on open water faces glare, reflections, floati
 
 ---
 
-## 3. Trash Storage Fullness Detection (`CHECK_BIN` — Pure Classical CV)
+## 3. Trash Storage Fullness Detection (Vision Intake Volume & Item Counter)
 
-Adding a **LEGO EV3 Medium Motor (`outC`)** as a camera pan turret replaces blind guesswork with direct visual inspection of the collection basket—without adding any extra sensors or training a third ML model.
+Because the boat uses a **fixed forward-mounted IMX500 AI Camera** (with no `outC` medium motor turret and zero extra sensors), basket fullness is tracked continuously at **\$0 extra hardware cost** by measuring and confirming every collected item right as it crosses the calibrated intake line—eliminating open-water inspection stops and CSI ribbon stress.
 
-### Hardware & Ribbon Cable Protection
-- **Boot Hard-Stop Homing:** Mount a fixed LEGO beam stop at `0°` (dead-ahead forward). At startup, `ev3dev` gently rotates `outC` at low torque (`20%` power) until motor stall against the hard stop, resets encoder `pan_deg = 0`, and backs off `2°` for tension-free alignment.
-- **Fixed Two-Position Stops Only:** The camera head only switches between two fixed stops: **`0°` (Front forward view)** and **`+180°` (Back bin inspection)**, reversing back to `0°`. Intermediate side angles and continuous $360^\circ$ rotation are forbidden in software so the CSI-2 ribbon cable never twists or snaps.
+### Calibrated Intake Geometry & Volume Sizing
+- **Fixed Flat-Water Assumption:** At the moment a tracked `trash` bounding box `(x1, y1, x2, y2)` enters the intake handoff zone ($y_2 \in [0.80H, 0.90H]$, $|e_x| < 0.22$), the camera-to-water distance at the conveyor mouth is constant. Therefore, pixel box area $A_{\text{px}} = w_{\text{px}} \cdot h_{\text{px}}$ maps consistently to physical item volume:
+  $$\text{units}_i = \operatorname{clamp}\!\left(\left(\frac{A_{\text{px}}}{A_{\text{ref\_500ml}}}\right)^{1.25},\; 0.35,\; 3.0\right)$$
+  *(Approximate equivalents: small cup/wrapper $\approx 0.5\text{u}$, standard 500 ml bottle $= 1.0\text{u}$, large 1.5 L bottle $\approx 2.0\text{u}$.)*
+- **One-Time Calibration:** Float one standard 500 ml plastic bottle at the conveyor intake lip to record `A_ref_500ml`, and configure basket `capacity_units` (default `10.0` bottle-equivalents) and `max_items` (default `12`) in Cockpit Settings.
 
-### `CHECK_BIN` Execution Protocol (Pure Classical CV Fill-Ratio)
-1. **Trigger Cadence:** Enter `CHECK_BIN` automatically after every **`K = 2` (or `3`)** completed `COLLECT` cycles, OR immediately if a `COLLECT` cycle experiences a conveyor encoder back-pressure stall.
-2. **Safe Stop Pre-Condition:** Only start pan if the boat is in verified open water ($\bar{w}_C \ge 0.85$). Command `throttle = 0`, `yaw_rate = 0`, `conveyor = OFF` and wait `0.4 s` for settle.
-3. **Inspection:** Pan `outC` to `+180°` (facing rear basket), wait `0.3 s` settle, capture 3 frames.
-4. **Matte Liner HSV Occlusion Test:** The collection basket interior is lined/painted a solid high-contrast matte color (e.g., **matte bright yellow** or **matte black**):
-   - Crop fixed **Basket Interior ROI** (`x_min, y_min, x_max, y_max`).
-   - Convert to HSV and count pixels matching the calibrated empty-liner HSV range (`[H_min..H_max, S_min..S_max, V_min..V_max]`).
-   - Compute occlusion:
-     $$\text{occluded\_pct} = 1 - \frac{\text{count}(\text{pixel} \in \text{HSV}_{\text{liner}})}{\text{area}(\text{ROI}_{\text{basket}})}$$
-   - **Decision:** If median `occluded_pct > 0.70` across 3 frames → set **`BIN_FULL = True`**; else `BIN_FULL = False`.
-5. **Mandatory Return to `0°`:** Command `outC` back to `0°`. Verify `abs(pan_deg) <= 3°` within `3.0 s` before any thrust motor may run. (Failure triggers `FAIL_SAFE_HALT`—never drive blind!)
+### Anti-Double-Count Pickup Confirmation & `BIN_FULL` Rule
+1. **Capture Candidate:** On entering `COLLECT`, save `pending_item` with its intake bounding-box volume `units_i`.
+2. **Confirm Pickup:** When `COLLECT` completes (`collect_timer >= T_collect`), commit `used_units += units_i` and `item_count += 1` **only if** the conveyor ran forward (`conveyor == 1`) for $\ge 2.5\text{ s}$ **and** no matching target remains stationary in front of the bow (prevents double-counting bounced items).
+3. **Instantaneous Fill Ratio:**
+   $$\text{fill\_pct} = \min\!\left(100,\; 100 \cdot \frac{\text{used\_units}}{\text{capacity\_units}}\right)$$
+4. **Full Trigger (`BIN_FULL`):** Set `BIN_FULL = True` → **`RETURN_HOME`** immediately whenever `fill_pct >= 80%` **OR** `item_count >= max_items` (leaves margin for the final item).
+5. **Shore Reset:** After unloading the basket at dock, tap **`Empty Bin (Reset 0%)`** in the Web Cockpit HUD to clear `used_units = 0`, `item_count = 0`, and `BIN_FULL = False`.
 
 ---
 
 ## 4. Coming Home Process (`RETURN_HOME` → `DOCK_WAIT` without GPS)
 
 ### Triggers
-- `BIN_FULL == True` (from `CHECK_BIN`)
+- `BIN_FULL == True` (from `BIN_ACCOUNTING` Vision Intake Volume & Item Counter)
 - EV3 `LOW_BATTERY` (`battery_v < 6.8 V` continuously for `5.0 s`)
 - Operator clicks **`RETURN_HOME`** on the Web Dashboard
 
@@ -84,7 +82,7 @@ Adding a **LEGO EV3 Medium Motor (`outC`)** as a camera pan turret replaces blin
 
 ### Homing Execution Sequence
 1. **Ignore Trash:** Lock out `APPROACH` and `COLLECT`; keep `conveyor = OFF`.
-2. **Coarse Gyro Homing:** Pivot to $\theta_{\text{home}}$ and cruise at `throttle = 0.35` with `AVOID_SHORE` active (`pan_deg = 0°` Front), performing a gentle `±35°` hull Gyro yaw scan every `6 s` to spot the AprilTag early.
+2. **Coarse Gyro Homing:** Pivot to $\theta_{\text{home}}$ and cruise at `throttle = 0.35` with `AVOID_SHORE` active, performing a gentle `±35°` hull Gyro yaw scan every `6 s` to spot the AprilTag early.
 3. **AprilTag Visual Servoing:** Once ID `0` is locked:
    - Steer yaw toward tag center (`e_x`).
    - **Narrow Corridor Relaxation:** Allow approaching the shoreline ONLY along the narrow heading corridor aligned with the AprilTag while keeping lateral collision checks active.
@@ -102,11 +100,10 @@ Under our **Strict Tiered Recovery Policy**, minor mechanical/navigation hiccups
 | Failure Scenario | Detection Signal | Tier | Immediate Automated Action | Resume / Recovery Condition |
 | :--- | :--- | :---: | :--- | :--- |
 | **Wi-Fi Signal Loss** | Operator WebSocket ping missing `> 1.5 s` (in `MANUAL`, `AUTO`, or `RETURN_HOME`) | **Tier 2** | `FAIL_SAFE_HALT`: All motors = `0`, conveyor `OFF` | Operator reconnects & clicks `RESET / MANUAL` |
-| **EV3 USB Link Drop / Pi 5 Crash** | EV3 receives no valid packet for `> 1.0 s` | **Tier 2** | EV3 independent watchdog cuts all 4 motor ports (`0`) | USB link restored & fresh heartbeat packets |
+| **EV3 USB Link Drop / Pi 5 Crash** | EV3 receives no valid packet for `> 1.0 s` | **Tier 2** | EV3 independent watchdog cuts all 3 motor ports (`0`) | USB link restored & fresh heartbeat packets |
 | **Camera Frame Freeze / CSI Drop** | No new IMX500 frame/metadata for `> 1.0 s` | **Tier 2** | `FAIL_SAFE_HALT` + Dashboard `CAMERA FAULT` alarm | Camera stream healthy + operator reset |
-| **Pan Turret Jam / Cable Risk** | After `CHECK_BIN` or scan, `abs(pan_deg) > 3°` after `3.0 s` | **Tier 2** | Lock thrust motors `0`, attempt 1 gentle `0°` re-home; if still off → `FAIL_SAFE_HALT` | Manual turret inspection & re-home |
 | **EV3 Gyro Runaway Drift** | During `AUTO` arming check, `abs(gyro_rate) > 1.0°/s` while stationary for `2.0 s` | **Tier 2** | Refuse `AUTO` engagement; alert `GYRO DRIFT — REBOOT/RECALIBRATE EV3` | Stationary EV3 gyro reset / power cycle |
-| **Conveyor Jam (Stick / Bag)** | `abs(conveyor_rpm) < 0.25 * target` for `> 0.6 s` | **Tier 1** | Pause `0.1 s` → Reverse `60%` for `0.8 s` → retry forward (max `2×`) | Clears itself; if 3rd stall → `conveyor_fault` + `CHECK_BIN` |
+| **Conveyor Jam (Stick / Bag)** | `abs(conveyor_rpm) < 0.25 * target` for `> 0.6 s` | **Tier 1** | Pause `0.1 s` → Reverse `60%` for `0.8 s` → retry forward (max `2×`) | Clears itself; if 3rd stall → `conveyor_fault` + Web UI alert |
 | **Propeller Weed / Plastic Tangle** | Thrust `left_rpm` or `right_rpm` `< 20%` target for `1.0 s` while `throttle > 0.25` | **Tier 1 → 2** | 1× reverse pulse (`-0.50` for `0.8 s`); if still stalled on retry → `FAIL_SAFE_HALT` | Clear prop manually + operator reset |
 | **Corner Trap** | `AVOID_SHORE` triggers `≥ 3×` in `20 s` | **Tier 1** | Reverse `2.0 s` (`-0.25`) + `160°–180°` gyro pivot to open water | Automatically resumes `SEARCH` |
 | **Wedged / Grounded** | `AVOID_SHORE` triggers `≥ 5×` in `35 s` (escape failed) | **Tier 2** | `FAIL_SAFE_HALT` + Dashboard `BOAT WEDGED` alarm | Operator `MANUAL` reverse/pickup |
@@ -122,24 +119,24 @@ The 10 Hz Pi 5 decision loop evaluates rules strictly in **descending priority o
 | Rule ID | Priority | Current State(s) | Exact Condition (`IF`) | Next State & Action (`THEN`) |
 | :--- | :---: | :--- | :--- | :--- |
 | **`R01`** | `P0` | `ANY` | `ui_estop == True` OR `wifi_hb_age > 1.5s` OR `ev3_usb_age > 1.0s` OR `cam_frame_age > 1.0s` OR `battery_v < 6.3V (2s)` | → **`FAIL_SAFE_HALT`**: `throttle=0, yaw=0, conveyor=0`, raise UI alarm |
-| **`R02`** | `P0` | `ANY` | `pan_fault == True` (`pan_deg` not within `0° ± 3°` after `3.0s` return) OR `prop_stall_persistent == True` OR `shore_hits_35s >= 5` | → **`FAIL_SAFE_HALT`**: Lock all motors `0`, require operator inspection |
-| **`R03`** | `P1` | `ANY` (except `R01` active) | `mode == MANUAL` OR operator touches Web joystick/WASD | → **`MANUAL`**: Forward operator `throttle, yaw_rate, conveyor, pan_deg` directly to EV3 |
-| **`R04`** | `P1` | `MANUAL` | Operator clicks `START AUTO` AND `gyro_drift_ok == True` AND `pan_homed == True` AND `wifi_hb_ok` | → **`SEARCH`**: Reset `bin_check_counter=0`, set `pan_deg=0`, cruise open water |
+| **`R02`** | `P0` | `ANY` | `prop_stall_persistent == True` OR `shore_hits_35s >= 5` | → **`FAIL_SAFE_HALT`**: Lock all motors `0`, require operator inspection |
+| **`R03`** | `P1` | `ANY` (except `R01` active) | `mode == MANUAL` OR operator touches Web joystick/WASD | → **`MANUAL`**: Forward operator `throttle, yaw_rate, conveyor, conveyor_speed` directly to EV3 (`Empty Bin` resets bin counter) |
+| **`R04`** | `P1` | `MANUAL` | Operator clicks `START AUTO` AND `gyro_drift_ok == True` AND `wifi_hb_ok` | → **`SEARCH`**: Cruise open water |
 | **`R05`** | `P2` | `SEARCH, APPROACH, COLLECT` | `shore_hits_20s >= 3` | → **`AVOID_SHORE` (Corner Escape)**: Reverse `-0.25` for `2.0s`, gyro pivot `160°–180°` toward `max(w_L, w_R)` |
 | **`R06`** | `P2` | `SEARCH, APPROACH, COLLECT, RETURN_HOME` | `w_C < 0.70` OR (`w_L < 0.55` AND `w_R < 0.55`) OR `w_emerg < 0.65` OR `floating_obs_blob` OR `canopy_band > 0.55` *(relaxed in narrow AprilTag corridor during `RETURN_HOME`)* | → **`AVOID_SHORE`**: `conveyor=0`, stop/reverse if critical, gyro turn `105°–135°` toward `max(w_L, w_R)` until `w_C >= 0.82` |
 | **`R07`** | `P3` | `AUTO` (`SEARCH, APPROACH, COLLECT`) | `bin_full == True` OR `battery_v < 6.8V (5s)` OR `ui_return_home == True` | → **`RETURN_HOME`**: `conveyor=0`, ignore trash, gyro pivot toward `home_bearing` |
 | **`R08`** | `P3` | `RETURN_HOME` | `apriltag_id0_locked == True` AND `d_tag <= 1.5m` | → **`DOCK_WAIT`**: `throttle=0, yaw=0, conveyor=0`, alert `ARRIVED AT DOCK` |
 | **`R09`** | `P3` | `RETURN_HOME` | `apriltag_id0_locked == True` AND `d_tag > 1.5m` | Stay **`RETURN_HOME`**: Visual servo yaw to tag center (`e_x`), `throttle=0.30` |
-| **`R10`** | `P3` | `RETURN_HOME` | `apriltag_id0_locked == False` AND `return_timer <= 45s` | Stay **`RETURN_HOME`**: Cruise toward `home_bearing` (`throttle=0.35`, `pan_deg=0°`), gentle `±35°` hull yaw scan every `6s` |
+| **`R10`** | `P3` | `RETURN_HOME` | `apriltag_id0_locked == False` AND `return_timer <= 45s` | Stay **`RETURN_HOME`**: Cruise toward `home_bearing` (`throttle=0.35`), gentle `±35°` hull yaw scan every `6s` |
 | **`R11`** | `P3` | `RETURN_HOME` | `return_timer > 45s` without AprilTag lock | → **`DOCK_WAIT` (`HOLD_WAIT`)**: Stop motors safely, alert operator `TAG NOT FOUND — TAKE MANUAL` |
-| **`R12`** | `P4` | `COLLECT` (done) | `collect_timer >= 5.0s` AND (`collect_count % K == 0` OR `conveyor_stall_flag`) AND `w_C >= 0.85` | → **`CHECK_BIN`**: `throttle=0, conveyor=0`, wait `0.4s` → pan `outC +180°` → sample 3 frames |
-| **`R13`** | `P4` | `CHECK_BIN` | `occluded_pct > 0.70` (median of 3 frames) | Pan `outC` to `0°` (`verify ±3°`), set `bin_full=True` → **`RETURN_HOME`** |
-| **`R14`** | `P4` | `CHECK_BIN` | `occluded_pct <= 0.70` (median of 3 frames) | Pan `outC` to `0°` (`verify ±3°`), set `bin_full=False` → **`SEARCH`** |
-| **`R15`** | `P5` | `APPROACH` | Tracked `trash` box enters intake (`y2 > 0.82H` AND `abs(e_x) < 0.22`) | → **`COLLECT`**: Lock gyro heading (`yaw=0`), `throttle=0.22`, `conveyor=1` for `5.0s` |
-| **`R16`** | `P5` | `COLLECT` | `collect_timer >= 5.0s` AND `(collect_count % K != 0)` | Increment `collect_count`, `conveyor=0` → **`SEARCH`** |
+| **`R12`** | `P4` | `COLLECT` (done) | `collect_timer >= T_collect` AND belt ran forward `>= 2.5s` AND target cleared bow intake | → **`BIN_ACCOUNTING`**: Commit `used_units += units_i`, `item_count += 1`, compute `fill_pct` |
+| **`R13`** | `P4` | `BIN_ACCOUNTING` | `fill_pct >= 80%` OR `item_count >= max_items` | Set `bin_full=True`, `conveyor=0` → **`RETURN_HOME`** |
+| **`R14`** | `P4` | `BIN_ACCOUNTING` | `fill_pct < 80%` AND `item_count < max_items` | Set `bin_full=False`, `conveyor=0` → **`SEARCH`** |
+| **`R15`** | `P5` | `APPROACH` | Tracked `trash` box enters intake (`y2` in `[0.80H, 0.90H]` AND `abs(e_x) < 0.22`) | → **`COLLECT`**: Save `pending_item` `(w_px, h_px)`, lock gyro heading (`yaw=0`), `throttle=0.22`, `conveyor=1` for `5.0–7.0s` |
+| **`R16`** | `P5` | `COLLECT` | `collect_timer >= T_collect` AND (target still in front of bow OR belt ran `< 2.5s` / fault) | Skip bin increment (prevent double-count), `conveyor=0` → **`SEARCH`** |
 | **`R17`** | `P5` | `COLLECT` (EV3 local 50 Hz) | `conveyor_rpm < 0.25 * target` for `0.6s` | Reverse conveyor `60%` for `0.8s` (max `2×`), else flag `conveyor_fault` |
 | **`R18`** | `P6` | `APPROACH` | Tracked `trash` width `box_w > max_intake_w(y2)` OR bottom-center outside navigable water | Reject target as oversized/shore-trapped → **`SEARCH`** (or `AVOID_SHORE` if close) |
 | **`R19`** | `P6` | `APPROACH` | Target lost `> 1.5s` | `conveyor=0` → **`SEARCH`** |
 | **`R20`** | `P6` | `SEARCH` | Valid in-water `trash` box (`box_w <= max_intake_w`) persists `>= 3` frames | → **`APPROACH`**: Visual servo `yaw_rate = Kp * e_x`, `throttle = 0.25..0.45` |
 | **`R21`** | `P7` | `SEARCH` | `wifi_rssi < -72 dBm` continuously for `3.0s` | Stay **`SEARCH`**: Bias gyro heading toward `home_bearing` until `RSSI >= -66 dBm` |
-| **`R22`** | `P8` | `SEARCH` | Open water (`w_C >= 0.82`), no target | Gyro-locked cruise (`throttle=0.35`, `8.0s`, `pan_deg=0°`) alternating with `2.5s` `±35°` hull yaw scan |
+| **`R22`** | `P8` | `SEARCH` | Open water (`w_C >= 0.82`), no target | Gyro-locked cruise (`throttle=0.35`, `8.0s`) alternating with `2.5s` `±35°` hull yaw scan |

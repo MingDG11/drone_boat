@@ -53,7 +53,6 @@ class BoatRuntimeState:
         self.yaw_rate = 0.0
         self.conveyor = 0
         self.conveyor_speed = 0.85
-        self.pan_deg = 0.0
 
     def register_heartbeat(self, now: Optional[float] = None) -> None:
         self.last_operator_hb = time.monotonic() if now is None else now
@@ -72,7 +71,6 @@ class BoatRuntimeState:
                 self.throttle = 0.0
                 self.yaw_rate = 0.0
                 self.conveyor = 0
-                self.pan_deg = 0.0
                 self.autopilot.on_enter_auto()
             return
 
@@ -125,15 +123,11 @@ class BoatRuntimeState:
                 ("throttle" in data and abs(float(data["throttle"])) > 0.01)
                 or ("yaw_rate" in data and abs(float(data["yaw_rate"])) > 0.01)
                 or ("conveyor" in data and int(data["conveyor"]) != 0)
-                or ("pan_deg" in data)
             )
             if has_manual_override:
                 self._set_mode("MANUAL", clear_actuators=False)
 
         if self.mode == "MANUAL":
-            if "pan_deg" in data:
-                self.pan_deg = 180.0 if float(data["pan_deg"]) >= 90.0 else 0.0
-
             if "conveyor" in data and not self.estop_latched:
                 self.conveyor = max(-1, min(1, int(data["conveyor"])))
 
@@ -182,7 +176,6 @@ class BoatRuntimeState:
             self.yaw_rate = max(-1.0, min(1.0, float(cmd.yaw_rate)))
             self.conveyor = max(-1, min(1, int(cmd.conveyor)))
             self.conveyor_speed = max(0.20, min(1.0, float(cmd.conveyor_speed)))
-            self.pan_deg = 180.0 if float(cmd.pan_deg) >= 90.0 else 0.0
             self.autopilot.fsm_state = cmd.fsm_state
             self.autopilot.status_text = cmd.status_text
             self._push_to_ev3()
@@ -199,7 +192,6 @@ class BoatRuntimeState:
                 yaw_rate=0.0,
                 conveyor=0,
                 conveyor_speed=self.conveyor_speed,
-                pan_deg=self.pan_deg,
             )
         else:
             self.ev3_client.set_command(
@@ -208,7 +200,6 @@ class BoatRuntimeState:
                 yaw_rate=self.yaw_rate,
                 conveyor=self.conveyor,
                 conveyor_speed=self.conveyor_speed,
-                pan_deg=self.pan_deg,
             )
 
     def snapshot(self) -> Dict[str, Any]:
@@ -246,7 +237,6 @@ class BoatRuntimeState:
                 "yaw_rate": round(self.yaw_rate, 2),
                 "conveyor": self.conveyor,
                 "conveyor_speed": round(self.conveyor_speed, 2),
-                "pan_deg": round(self.pan_deg, 1),
             },
             "ai": {**self.autopilot.get_status(), "error": self.auto_error},
             "ev3": ev3,
@@ -289,7 +279,6 @@ def create_app(
         return {
             "throttle": runtime.throttle if not (runtime.estop_latched or runtime.watchdog_halted) else 0.0,
             "gyro_yaw_deg": ev3.get("gyro_yaw_deg", 0.0),
-            "pan_deg": ev3.get("pan_deg", runtime.pan_deg),
             "conveyor_rpm": ev3.get("conveyor_rpm", 0.0),
         }
 

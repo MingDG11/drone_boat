@@ -68,6 +68,7 @@ Because public datasets (like MaSTr1325 or FloW-Img) represent open seas or spec
   - **~60% Calm Lake / Pond:** Open water, approaching shorelines at head-on and 45° angles, tree reflections, sun glare, shadowed banks, floating bottles/cups/wrappers at 0.5 m to 6 m.
   - **~40% Swimming Pool:** Clean empty pool sweeps, approaching tiled pool walls/steps, pool glare/caustics, floating trash targets for demo validation.
   - **Hard Negatives (Crucial!):** Clips with *zero trash* containing bright sun sparkles, floating leaves, ripples, and shoreline reflections to suppress false-positive trash triggers.
+  - **Intake Volume Calibration Frame:** Capture 1 short reference frame/clip with a standard 500 ml plastic bottle positioned right at the conveyor intake lip (`y2 ≈ 0.82H`) to measure `A_ref_500ml` (reference bounding-box pixel area) for the Vision Intake Volume & Item Counter.
 
 ### Stage 2 — Clip-Level Split (Zero Temporal Leakage)
 - **Rule:** Never split consecutive video frames randomly into `train` / `val` / `test`. Adjacent frames at 2–5 FPS are near-duplicates and artificially inflate validation scores.

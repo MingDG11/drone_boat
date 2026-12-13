@@ -31,7 +31,7 @@
         <mxCell id="d_split" value="&lt;b&gt;Clip-Level Split (Zero Leakage)&lt;/b&gt;&lt;br&gt;600–900 Curated Frames&lt;br&gt;70% Train / 15% Val / 15% Test&lt;br&gt;Grouped by session ID + Hard Negatives" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#475569;fontSize=12;" vertex="1" parent="1">
           <mxGeometry x="95" y="275" width="330" height="90" as="geometry"/>
         </mxCell>
-        <mxCell id="d_label_det" value="&lt;b&gt;Trash BBox Labeling&lt;/b&gt;&lt;br&gt;Single Class: 'trash'&lt;br&gt;CVAT / Roboflow Video Interpolation" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF3C7;strokeColor=#D97706;fontSize=11;" vertex="1" parent="1">
+        <mxCell id="d_label_det" value="&lt;b&gt;Trash BBox Labeling&lt;/b&gt;&lt;br&gt;Single Class: 'trash'&lt;br&gt;CVAT / Roboflow Video Interpolation&lt;br&gt;+ 500 ml Intake Reference BBox (A_ref)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF3C7;strokeColor=#D97706;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="55" y="425" width="195" height="95" as="geometry"/>
         </mxCell>
         <mxCell id="d_label_seg" value="&lt;b&gt;Water Mask Labeling&lt;/b&gt;&lt;br&gt;Binary: water (1) vs non-water (0)&lt;br&gt;SAM 2 Auto-Mask + Human QA" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF3C7;strokeColor=#D97706;fontSize=11;" vertex="1" parent="1">
@@ -67,7 +67,7 @@
         <mxCell id="e_cpu" value="&lt;b&gt;Pi 5 CPU (XNNPACK, 2-3 Cores)&lt;/b&gt;&lt;br&gt;Runs water_seg.tflite @ 8–12 Hz&lt;br&gt;Emits 256x256 Binary Water Mask" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DBEAFE;strokeColor=#2563EB;fontSize=12;" vertex="1" parent="1">
           <mxGeometry x="1145" y="425" width="290" height="100" as="geometry"/>
         </mxCell>
-        <mxCell id="e_fusion" value="&lt;b&gt;10 Hz Perception Fusion &amp;amp; FSM&lt;/b&gt;&lt;br&gt;- 3-Sector Shore Safety (EMA + Hysteresis)&lt;br&gt;- Shoreline-Trap Trash Rejection&lt;br&gt;- IoU Target Tracker -&amp;gt; EV3 Commands" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DCFCE7;strokeColor=#16A34A;fontSize=12;" vertex="1" parent="1">
+        <mxCell id="e_fusion" value="&lt;b&gt;10 Hz Perception Fusion &amp;amp; FSM&lt;/b&gt;&lt;br&gt;- 3-Sector Shore Safety (EMA + Hysteresis)&lt;br&gt;- Shoreline-Trap Trash Rejection&lt;br&gt;- Vision Intake Volume &amp;amp; Item Counter -&amp;gt; BIN_FULL&lt;br&gt;- IoU Target Tracker -&amp;gt; EV3 Commands" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DCFCE7;strokeColor=#16A34A;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="1145" y="280" width="290" height="105" as="geometry"/>
         </mxCell>
         <mxCell id="e_soak" value="&lt;b&gt;Edge Soak Verification&lt;/b&gt;&lt;br&gt;Loop &amp;ge; 8 Hz | Pi 5 Temp &amp;lt; 75&amp;deg;C&lt;br&gt;Live HUD Overlay Check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F1F5F9;strokeColor=#475569;fontSize=11;" vertex="1" parent="1">

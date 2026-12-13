@@ -30,8 +30,7 @@ Because the hull and conveyor are already built (or nearly complete), electronic
 | **Raspberry Pi 5 (8GB RAM)** | 1 | High-level AI brain, water segmentation, FSM control, Wi-Fi AP & Web Dashboard | USB-C power, CSI-2, USB-A host, Wi-Fi AP | **Rail A:** Dedicated 5V/5A USB-C Power Bank |
 | **Raspberry Pi AI Camera (IMX500)** | 1 | RGB image capture + on-sensor INT8 NPU running floating trash detection | MIPI CSI-2 ribbon cable to Pi 5 | Powered via Pi 5 CSI-2 |
 | **LEGO Mindstorms EV3 Brick** | 1 | Real-time 50 Hz deterministic controller (`ev3dev` Linux on microSD) | USB Ethernet (`usb0` / TCP-UDP) to Pi 5 | **Rail B:** EV3 7.4V Li-ion / 9V battery pack |
-| **LEGO EV3 Large Motors** | 3 | 2× Differential thrust (Left/Right propellers or paddles), 1× Central conveyor drive (with built-in encoders) | EV3 Output Ports `outA` (Right), `outD` (Left), `outB` (Conveyor) | Rail B (via EV3 motor drivers) |
-| **LEGO EV3 Medium Motor** | 1 | **Camera Head Flip Motor** (fixed two-position stop: `0°` Front forward view / `+180°` Back bin inspection — protects CSI ribbon) | EV3 Output Port `outC` | Rail B (via EV3 motor driver) |
+| **LEGO EV3 Large Motors** | 3 | 2× Differential thrust (`outA` Right with `RIGHT_MOTOR_SIGN = -1`, `outD` Left with `LEFT_MOTOR_SIGN = 1`), 1× Central conveyor drive (`outB`, with built-in encoders) | EV3 Output Ports `outA` (Right), `outD` (Left), `outB` (Conveyor) | Rail B (via EV3 motor drivers) |
 | **LEGO EV3 Gyro Sensor** | 1 | Closed-loop heading hold against wind drift + deterministic angle turns (`AVOID_SHORE` / `SEARCH` / `RETURN_HOME`) | EV3 Input Port `in1` | Rail B (via EV3 sensor bus) |
 | **A3 AprilTag Beacon (`36h11`, ID 0)** | 1 | Passive waterproof visual homing landmark placed at launch point on shore/poolside (~8–15 m OpenCV detection range) | Optical (via Pi AI Camera) | Passive (Zero Power) |
 
@@ -39,7 +38,7 @@ Because the hull and conveyor are already built (or nearly complete), electronic
 > **Power Rail Isolation:** Never power the Pi 5 from the EV3 or share motor batteries with the Pi 5. Motor stall spikes on LEGO Large Motors will cause voltage sags that brown out the Pi 5 or corrupt its SD card. Keep Rail A and Rail B electrically separate (connected only via the USB data cable).
 
 ### Camera Mounting Geometry, Hull Dynamics & Why Vision Beats MDE
-- **Mount Position:** Elevated on the forward bridge between the two hulls, **35–45 cm above the waterline**, pitched **15°–20° downward** so the bottom of the frame terminates just ahead of the conveyor intake lip and the horizon sits in the upper ~20–25% of the frame. The 36 in deck length gives generous slack for the CSI-2 ribbon loop across the `outC` turret sweep.
+- **Mount Position:** Fixed forward mount on the bridge between the two hulls, **35–45 cm above the waterline**, pitched **15°–20° downward** so the bottom of the frame terminates just ahead of the conveyor intake lip and the horizon sits in the upper ~20–25% of the frame. Because the mount is rigid above a flat water plane, intake bounding-box pixel area at the conveyor mouth maps consistently to physical object size for the Vision Intake Volume & Item Counter.
 - **36 in × 19 in Hull Dynamics Implications:**
   - **Wide 19 in (48.3 cm) Beam:** Gives a strong differential-thrust lever arm between `outD` (Left) and `outA` (Right) for crisp yaw authority.
   - **36 in (91.4 cm) Hull Length & Inertia:** Longer hull displacement increases water momentum and stern swing radius during turns → maintain a **`~2.2–2.5 m` shoreline standoff**, use **PWM slew-rate limiting** on `outD`/`outA` to prevent LEGO Large Motor stall/current spikes, and calibrate `max_intake_w(y2)` directly to the physical conveyor mouth width between the hulls.
@@ -57,22 +56,22 @@ flowchart LR
     subgraph PI5["Raspberry Pi 5 (8GB) — Rail A (5V/5A)"]
         CAM["Pi AI Camera (IMX500 NPU)<br/>Trash BBoxes (.rpk @ >=20 FPS)"]
         SEG["Water Segmenter (.tflite)<br/>XNNPACK on Pi 5 CPU (@ 8-12 Hz)"]
-        AUX["Classical CV Aux<br/>AprilTag 36h11 + HSV Bin Fill + RSSI"]
-        FSM["8-State Control FSM + Watchdog<br/>(MANUAL / SEARCH / APPROACH / COLLECT / CHECK_BIN / AVOID_SHORE / RETURN_HOME / DOCK_WAIT)"]
+        AUX["Classical CV & Bin Estimator<br/>AprilTag 36h11 + Vision Intake Volume Counter + RSSI"]
+        FSM["7-State Control FSM + Watchdog<br/>(MANUAL / SEARCH / APPROACH / COLLECT / AVOID_SHORE / RETURN_HOME / DOCK_WAIT)"]
         WEB["Wi-Fi AP + FastAPI/WebSocket Server"]
     end
     subgraph EV3["LEGO EV3 (ev3dev) — Rail B (7.4V/9V)"]
-        LOOP["50 Hz Daemon<br/>Gyro Heading PID + Jam/Prop Stall + Pan Hard-Stop + 1.0s Watchdog"]
-        MOT["Left/Right Thrust + Conveyor + Pan Turret (outC) + Gyro"]
+        LOOP["50 Hz Daemon<br/>Gyro Heading PID + outA Polarity (-1) + Jam/Prop Stall + 1.0s Watchdog"]
+        MOT["Left/Right Thrust (outD/outA) + Conveyor (outB) + Gyro (in1)"]
     end
 
     OP <-->|"Wi-Fi Hotspot (10-20 Hz)"| WEB
     WEB <--> FSM
     CAM -->|"RGB Frame + Tensor Metadata"| SEG
-    CAM -->|"RGB Frame"| AUX
+    CAM -->|"RGB Frame + Intake BBox"| AUX
     CAM -->|"Trash Detections"| FSM
     SEG -->|"3-Sector Water Mask + Canopy/Blob"| FSM
-    AUX -->|"Tag Pose / Bin Occ% / RSSI"| FSM
+    AUX -->|"Tag Pose / Bin Fill% / RSSI"| FSM
     FSM -->|"USB Ethernet (10-20 Hz): throttle, yaw_rate, conveyor, mode"| LOOP
     LOOP -->|"Telemetry: gyro_yaw, motor_rpm, jam_flag"| FSM
     LOOP <--> MOT
@@ -101,7 +100,7 @@ Operating an untethered motorized boat on an outdoor lake without GPS requires s
 All six operational deep-dive topics have been resolved and codified into [[04-OPERATIONAL-RULES-AND-RECOVERY]]:
 1. **Free-Roam Search & Trash Discovery:** 8 s Gyro Bounce-and-Sweep + `105°–135°` asymmetric shore bounce + Corner-Escape + `-72 dBm` Wi-Fi RSSI soft geofence.
 2. **Collision Avoidance Edge Cases:** Balanced 3-Layer Defense (morphological/EMA glare filter, floating-log & oversized-trash guard, `~2.0 m` standoff + upper-center canopy check).
-3. **Trash Storage Fullness Detection:** `outC` EV3 Medium Motor pans camera `+180°` to inspect a matte high-contrast basket liner via pure classical CV HSV occlusion (`>70%` → `BIN_FULL`).
+3. **Trash Storage Fullness Detection:** Zero-hardware **Vision Intake Volume & Item Counter** (`pi5/bin_estimator.py`) scores each confirmed `trash` bounding box entering the calibrated intake handoff zone (`y2` in `[0.80H, 0.90H]`) in 500 ml bottle-equivalents (`fill_pct >= 80%` or `item_count >= max_items` → `BIN_FULL` → `RETURN_HOME`, with one-tap `Empty Bin` reset on shore).
 4. **Coming Home Process (`RETURN_HOME`):** Launch gyro `0°` + dead-reckoning bearing + OpenCV A3 AprilTag (`36h11`, ID `0`) visual servoing to `~1.5 m` standoff (`DOCK_WAIT`).
-5. **Worst-Case Scenarios & Failure Recovery:** Strict Tiered Recovery (Tier 1 soft auto-retries/corner escape/`<6.8V` auto-return; Tier 2 `FAIL_SAFE_HALT` on Wi-Fi/USB/camera/turret/gyro/`<6.3V` faults).
+5. **Worst-Case Scenarios & Failure Recovery:** Strict Tiered Recovery (Tier 1 soft auto-retries/corner escape/`<6.8V` auto-return; Tier 2 `FAIL_SAFE_HALT` on Wi-Fi/USB/camera/gyro/`<6.3V` faults).
 6. **Formal Rule-Based Workflow Matrix:** Complete prioritized rule table (`R01`–`R22`).

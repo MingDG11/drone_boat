@@ -1,4 +1,4 @@
-"""EV3 50 Hz real-time motor, gyro, and camera pan turret daemon for ev3dev2."""
+"""EV3 50 Hz real-time motor and gyro daemon for ev3dev2."""
 
 import argparse
 import json
@@ -14,10 +14,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ev3_daemon")
 
-PAN_FRONT_DEG = 0.0
-PAN_BACK_DEG = 180.0
-PAN_MIN_DEG = PAN_FRONT_DEG
-PAN_MAX_DEG = PAN_BACK_DEG
 SLEW_RATE_PER_SEC = 1.5  # Smooth thrust ramp for 36 in x 19 in catamaran inertia
 USB_WATCHDOG_S = 1.0
 MAX_THRUST_RPM = 170.0
@@ -25,19 +21,13 @@ MAX_CONVEYOR_RPM = 150.0
 DEFAULT_CONVEYOR_SPEED = 0.85
 MIN_CONVEYOR_SPEED = 0.20
 MAX_CONVEYOR_SPEED = 1.00
-PAN_TURN_SPEED_PCT = 8
-PAN_HOME_SPEED_PCT = 10
-PAN_RAMP_MS = 400
+LEFT_MOTOR_SIGN = 1
+RIGHT_MOTOR_SIGN = -1
 
 
 def clamp(value: float, low: float, high: float) -> float:
     """Clamp numeric value to [low, high]."""
     return max(low, min(high, value))
-
-
-def snap_pan_deg(angle: float) -> float:
-    """Snap camera pan target strictly to fixed 0 deg (Front) or 180 deg (Back)."""
-    return PAN_BACK_DEG if float(angle) >= 90.0 else PAN_FRONT_DEG
 
 
 def wrap_angle_deg(angle: float) -> float:
@@ -56,7 +46,6 @@ class EV3Command:
         yaw_rate: float = 0.0,
         conveyor: int = 0,
         conveyor_speed: float = DEFAULT_CONVEYOR_SPEED,
-        pan_deg: float = 0.0,
         gyro_reset: bool = False,
     ) -> None:
         self.seq = seq
@@ -65,7 +54,6 @@ class EV3Command:
         self.yaw_rate = yaw_rate
         self.conveyor = conveyor
         self.conveyor_speed = conveyor_speed
-        self.pan_deg = pan_deg
         self.gyro_reset = gyro_reset
 
 
@@ -83,8 +71,6 @@ class EV3Telemetry:
         conveyor_rpm: float = 0.0,
         conveyor_jam: bool = False,
         prop_stall: bool = False,
-        pan_deg: float = 0.0,
-        pan_homed: bool = False,
         battery_v: float = 0.0,
         watchdog_tripped: bool = True,
     ) -> None:
@@ -97,8 +83,6 @@ class EV3Telemetry:
         self.conveyor_rpm = conveyor_rpm
         self.conveyor_jam = conveyor_jam
         self.prop_stall = prop_stall
-        self.pan_deg = pan_deg
-        self.pan_homed = pan_homed
         self.battery_v = battery_v
         self.watchdog_tripped = watchdog_tripped
 
@@ -113,8 +97,6 @@ class EV3Telemetry:
             "conveyor_rpm": round(self.conveyor_rpm, 1),
             "conveyor_jam": self.conveyor_jam,
             "prop_stall": self.prop_stall,
-            "pan_deg": round(self.pan_deg, 1),
-            "pan_homed": self.pan_homed,
             "battery_v": round(self.battery_v, 2),
             "watchdog_tripped": self.watchdog_tripped,
         }
@@ -123,21 +105,15 @@ class EV3Telemetry:
 class HardwareBackend:
     """Abstract actuator & sensor interface for EV3 hardware."""
 
-    def home_pan_turret(self) -> bool:
-        raise NotImplementedError
-
     def read_sensors(self, dt: float) -> Dict[str, float]:
         raise NotImplementedError
 
     def write_actuators(
-        self, left_duty: float, right_duty: float, conv_duty: float, pan_target_deg: float
+        self, left_duty: float, right_duty: float, conv_duty: float
     ) -> None:
         raise NotImplementedError
 
     def stop_all(self) -> None:
-        raise NotImplementedError
-
-    def current_pan_deg(self) -> float:
         raise NotImplementedError
 
     def reset_gyro(self) -> None:
@@ -148,7 +124,7 @@ class Ev3DevHardwareBackend(HardwareBackend):
     """LEGO Mindstorms EV3 hardware backend via python-ev3dev2."""
 
     def __init__(self) -> None:
-        from ev3dev2.motor import LargeMotor, MediumMotor, OUTPUT_A, OUTPUT_B, OUTPUT_C, OUTPUT_D
+        from ev3dev2.motor import LargeMotor, OUTPUT_A, OUTPUT_B, OUTPUT_D
         from ev3dev2.power import PowerSupply
         from ev3dev2.sensor import INPUT_1
         from ev3dev2.sensor.lego import GyroSensor
@@ -156,48 +132,27 @@ class Ev3DevHardwareBackend(HardwareBackend):
         self.right_motor = LargeMotor(OUTPUT_A)
         self.left_motor = LargeMotor(OUTPUT_D)
         self.conv_motor = LargeMotor(OUTPUT_B)
-        self.pan_motor = MediumMotor(OUTPUT_C)
         self.gyro = GyroSensor(INPUT_1)
         self.power = PowerSupply()
         self._gyro_offset = 0.0
-        self._pan_target_deg = 0.0
 
         for m in (self.left_motor, self.right_motor, self.conv_motor):
             m.stop_action = "brake"
-        self.pan_motor.stop_action = "hold"
-        try:
-            self.pan_motor.ramp_up_sp = PAN_RAMP_MS
-            self.pan_motor.ramp_down_sp = PAN_RAMP_MS
-        except Exception:
-            pass
-
-    def home_pan_turret(self) -> bool:
-        """Gently seek mechanical 0-degree forward hard stop and reset encoder."""
-        try:
-            self.pan_motor.on(-PAN_HOME_SPEED_PCT)
-            time.sleep(1.0)
-            self.pan_motor.stop()
-            self.pan_motor.position = 0
-            self._pan_target_deg = 0.0
-            return True
-        except Exception as exc:
-            logger.error("Pan turret homing failed: %s", exc)
-            return False
-
-    def current_pan_deg(self) -> float:
-        return float(self.pan_motor.position)
 
     def reset_gyro(self) -> None:
         angle, _ = self.gyro.angle_and_rate
         self._gyro_offset = float(angle)
 
     def write_actuators(
-        self, left_duty: float, right_duty: float, conv_duty: float, pan_target_deg: float
+        self, left_duty: float, right_duty: float, conv_duty: float
     ) -> None:
-        self.left_motor.duty_cycle_sp = int(round(clamp(left_duty, -1.0, 1.0) * 100))
+        left_hw = clamp(left_duty, -1.0, 1.0) * LEFT_MOTOR_SIGN
+        right_hw = clamp(right_duty, -1.0, 1.0) * RIGHT_MOTOR_SIGN
+
+        self.left_motor.duty_cycle_sp = int(round(left_hw * 100))
         self.left_motor.run_direct()
 
-        self.right_motor.duty_cycle_sp = int(round(clamp(right_duty, -1.0, 1.0) * 100))
+        self.right_motor.duty_cycle_sp = int(round(right_hw * 100))
         self.right_motor.run_direct()
 
         if abs(conv_duty) < 0.02:
@@ -206,13 +161,8 @@ class Ev3DevHardwareBackend(HardwareBackend):
             self.conv_motor.duty_cycle_sp = int(round(clamp(conv_duty, -1.0, 1.0) * 100))
             self.conv_motor.run_direct()
 
-        clamped_pan = snap_pan_deg(pan_target_deg)
-        if abs(clamped_pan - self._pan_target_deg) >= 1.0:
-            self._pan_target_deg = clamped_pan
-            self.pan_motor.on_to_position(PAN_TURN_SPEED_PCT, int(round(clamped_pan)), brake=True, block=False)
-
     def stop_all(self) -> None:
-        for m in (self.left_motor, self.right_motor, self.conv_motor, self.pan_motor):
+        for m in (self.left_motor, self.right_motor, self.conv_motor):
             try:
                 m.stop()
             except Exception:
@@ -223,10 +173,9 @@ class Ev3DevHardwareBackend(HardwareBackend):
         return {
             "gyro_yaw_deg": (float(angle) - self._gyro_offset) % 360.0,
             "gyro_rate_dps": float(rate),
-            "left_rpm": float(self.left_motor.speed) * 60.0 / 360.0,
-            "right_rpm": float(self.right_motor.speed) * 60.0 / 360.0,
+            "left_rpm": float(self.left_motor.speed) * LEFT_MOTOR_SIGN * 60.0 / 360.0,
+            "right_rpm": float(self.right_motor.speed) * RIGHT_MOTOR_SIGN * 60.0 / 360.0,
             "conveyor_rpm": float(self.conv_motor.speed) * 60.0 / 360.0,
-            "pan_deg": float(self.pan_motor.position),
             "battery_v": float(self.power.measured_volts),
         }
 
@@ -246,7 +195,6 @@ class EV3Controller:
         self._left_duty = 0.0
         self._right_duty = 0.0
         self._heading_lock_deg = None
-        self._pan_homed = self.backend.home_pan_turret()
 
         # Boot stationary gyro drift check
         self._drift_window_s = drift_check_window_s
@@ -265,7 +213,6 @@ class EV3Controller:
         self._prop_stall = False
 
         self.telemetry = EV3Telemetry(
-            pan_homed=self._pan_homed,
             watchdog_tripped=True,
         )
 
@@ -299,7 +246,6 @@ class EV3Controller:
             yaw_rate=clamp(float(payload.get("yaw_rate", 0.0)), -1.0, 1.0),
             conveyor=new_conv,
             conveyor_speed=conv_speed,
-            pan_deg=snap_pan_deg(float(payload.get("pan_deg", 0.0))),
             gyro_reset=bool(payload.get("gyro_reset", False)),
         )
         self.telemetry.seq_ack = self.cmd.seq
@@ -339,8 +285,6 @@ class EV3Controller:
                 conveyor_rpm=sensors["conveyor_rpm"],
                 conveyor_jam=self._conveyor_jam,
                 prop_stall=self._prop_stall,
-                pan_deg=sensors["pan_deg"],
-                pan_homed=self._pan_homed,
                 battery_v=sensors["battery_v"],
                 watchdog_tripped=True,
             )
@@ -380,9 +324,7 @@ class EV3Controller:
         # Conveyor control + encoder jam-reverse reflex
         conv_duty = self._step_conveyor(dt, sensors["conveyor_rpm"])
 
-        # Fixed two-position camera head (outC: 0 deg Front / 180 deg Back)
-        pan_target = snap_pan_deg(self.cmd.pan_deg)
-        self.backend.write_actuators(self._left_duty, self._right_duty, conv_duty, pan_target)
+        self.backend.write_actuators(self._left_duty, self._right_duty, conv_duty)
 
         self.telemetry = EV3Telemetry(
             seq_ack=self.cmd.seq,
@@ -394,8 +336,6 @@ class EV3Controller:
             conveyor_rpm=sensors["conveyor_rpm"],
             conveyor_jam=self._conveyor_jam,
             prop_stall=self._prop_stall,
-            pan_deg=sensors["pan_deg"],
-            pan_homed=self._pan_homed,
             battery_v=sensors["battery_v"],
             watchdog_tripped=False,
         )

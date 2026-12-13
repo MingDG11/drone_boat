@@ -10,7 +10,6 @@
     yaw_rate: 0,
     conveyor: 0,
     conveyorSpeed: Math.max(20, Math.min(100, Number(localStorage.getItem("boat.conveyorSpeed")) || 85)),
-    pan_deg: 0,
     domain: "LAKE",
     scenario: "TRASH",
     recording: false,
@@ -29,7 +28,6 @@
   const recBadge = document.getElementById("rec-badge");
   const valBatt = document.getElementById("val-batt");
   const valGyro = document.getElementById("val-gyro");
-  const valPan = document.getElementById("val-pan");
   const valPing = document.getElementById("val-ping");
   const hudEnv = document.getElementById("hud-env");
   const hudLrpm = document.getElementById("hud-lrpm");
@@ -138,7 +136,6 @@
       if (typeof t.cmd.conveyor_speed === "number") {
         syncConveyorSlider(Math.round(t.cmd.conveyor_speed * 100), false);
       }
-      setActiveInGroup("data-pan", Number(t.cmd.pan_deg || 0) >= 90 ? 180 : 0);
     }
 
     btnResetEstop.hidden = !state.estopLatched;
@@ -147,7 +144,6 @@
     const ev3 = t.ev3 || {};
     valBatt.textContent = `${Number(ev3.battery_v || 0).toFixed(2)}V`;
     valGyro.textContent = `${Math.round(Number(ev3.gyro_yaw_deg || 0))}\u00B0`;
-    valPan.textContent = `${Math.round(Number(ev3.pan_deg || 0))}\u00B0`;
     hudLrpm.textContent = Math.round(Number(ev3.left_rpm || 0));
     hudRrpm.textContent = Math.round(Number(ev3.right_rpm || 0));
     hudCrpm.textContent = Math.round(Number(ev3.conveyor_rpm || 0));
@@ -242,8 +238,9 @@
     function updateFromClient(clientX, clientY) {
       const rect = zoneEl.getBoundingClientRect();
       const r = maxRadius();
-      let dx = clientX - (rect.left + rect.width / 2);
-      let dy = clientY - (rect.top + rect.height / 2);
+      const mode = getAxisMode();
+      let dx = mode === "throttle" ? 0 : clientX - (rect.left + rect.width / 2);
+      let dy = mode === "yaw" ? 0 : clientY - (rect.top + rect.height / 2);
       const dist = Math.hypot(dx, dy);
       if (dist > r) {
         dx = (dx / dist) * r;
@@ -255,18 +252,24 @@
       if (Math.abs(nx) < 0.06) nx = 0;
       if (Math.abs(ny) < 0.06) ny = 0;
 
-      const mode = getAxisMode();
+      let nextThrottle = state.throttle;
+      let nextYaw = state.yaw_rate;
       if (mode === "throttle") {
         nx = 0;
+        nextThrottle = Number(ny.toFixed(2));
         moveKnob(0, ny);
-        pushDrive(Number(ny.toFixed(2)), state.yaw_rate);
       } else if (mode === "yaw") {
         ny = 0;
+        nextYaw = Number(nx.toFixed(2));
         moveKnob(nx, 0);
-        pushDrive(state.throttle, Number(nx.toFixed(2)));
       } else {
+        nextThrottle = Number(ny.toFixed(2));
+        nextYaw = Number(nx.toFixed(2));
         moveKnob(nx, ny);
-        pushDrive(Number(ny.toFixed(2)), Number(nx.toFixed(2)));
+      }
+
+      if (nextThrottle !== state.throttle || nextYaw !== state.yaw_rate || state.mode === "AUTO") {
+        pushDrive(nextThrottle, nextYaw);
       }
     }
 
@@ -282,6 +285,7 @@
     }
 
     zoneEl.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
       pointerId = e.pointerId;
       zoneEl.setPointerCapture(e.pointerId);
       updateFromClient(e.clientX, e.clientY);
@@ -291,6 +295,7 @@
     });
     zoneEl.addEventListener("pointerup", release);
     zoneEl.addEventListener("pointercancel", release);
+    zoneEl.addEventListener("lostpointercapture", release);
 
     return { moveKnob, release };
   }
@@ -467,7 +472,7 @@
     });
   }
 
-  // Segmented Hardware Controls (Conveyor, Pan, Domain, Scenario)
+  // Segmented Hardware Controls (Conveyor, Domain, Scenario)
   document.querySelectorAll("[data-conv]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const val = Number(btn.getAttribute("data-conv"));
@@ -477,17 +482,6 @@
         conveyor: val,
         conveyor_speed: Number((state.conveyorSpeed / 100).toFixed(2)),
       };
-      if (state.mode === "AUTO") payload.mode = "MANUAL";
-      sendWs(payload);
-    });
-  });
-
-  document.querySelectorAll("[data-pan]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const deg = Number(btn.getAttribute("data-pan"));
-      state.pan_deg = deg;
-      setActiveInGroup("data-pan", deg);
-      const payload = { pan_deg: deg };
       if (state.mode === "AUTO") payload.mode = "MANUAL";
       sendWs(payload);
     });

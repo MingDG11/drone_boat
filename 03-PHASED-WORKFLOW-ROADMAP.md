@@ -18,17 +18,17 @@ Because the catamaran hull and central conveyor belt are already built (or nearl
 1. **Power & Physical Integration:**
    - Mount Pi 5 + AI Camera in a splash-proof forward housing (camera 30–40 cm above waterline, 15°–20° pitch down, clear view of intake).
    - Mount EV3 Brick on **separate** battery rail (`Rail B`) with USB data cable to Pi 5 (`Rail A`).
-   - Wire Left/Right Thrust Large Motors (`outD`, `outA`), Conveyor Large Motor (`outB`), **Camera Pan Medium Motor (`outC`) with `0°` LEGO mechanical hard-stop**, and EV3 Gyro (`in1`).
-   - Verify CSI-2 ribbon cable slack across full `[0°, +180°]` Front-to-Back sweep, line/paint the collection basket interior in a high-contrast matte color, and prepare a laminated **A3 AprilTag (`36h11`, ID `0`)** launch beacon.
+   - Wire Left/Right Thrust Large Motors (`outD`, `outA` with `RIGHT_MOTOR_SIGN = -1`), Conveyor Large Motor (`outB`), and EV3 Gyro (`in1`).
+   - Prepare a laminated **A3 AprilTag (`36h11`, ID `0`)** launch beacon.
 2. **EV3 `ev3dev` Bring-Up:**
    - Flash `ev3dev` onto microSD, configure static USB Ethernet (`10.42.0.2`), verify SSH from Pi 5 (`10.42.0.1`).
-   - Implement and bench-test the **50 Hz EV3 daemon**: differential motor mixing, Gyro heading hold + boot drift check, `outC` hard-stop homing, conveyor/prop stall reflex, and 1.0 s USB watchdog.
+   - Implement and bench-test the **50 Hz EV3 daemon**: differential motor mixing with `outA` polarity inversion, Gyro heading hold + boot drift check, conveyor/prop stall reflex, and 1.0 s USB watchdog.
 3. **Pi 5 Wi-Fi AP & Web Dashboard:**
    - Configure Pi 5 Wi-Fi Hotspot (`waste-boat-ap`) + FastAPI/WebSocket server.
    - Build mobile/laptop dashboard: Virtual joystick/WASD, `MANUAL`/`E-STOP` controls, 1.5 s heartbeat watchdog, live MJPEG/WebRTC camera feed, and **Record Dataset Clip** button (`2–5 FPS` frame saver).
 4. **Water Test (Manual Only) & Raw Footage Capture:**
    - Test hull buoyancy, straight-line trim, conveyor pickup torque, and Wi-Fi range in swimming pool, then calm lake.
-   - Record **600–900+ diverse frames** (~60% calm lake, ~40% swimming pool) covering trash targets, shoreline approaches, glare, shadows, and empty-water hard negatives; calibrate empty basket HSV range and verify OpenCV AprilTag detection range (`8–15 m`).
+   - Record **600–900+ diverse frames** (~60% calm lake, ~40% swimming pool) covering trash targets, shoreline approaches, glare, shadows, and empty-water hard negatives; capture 1 reference frame with a 500 ml bottle at the intake lip to measure `A_ref_500ml`, set basket `capacity_units`, and verify OpenCV AprilTag detection range (`8–15 m`).
 
 ### Phase 1 Exit Criteria
 - [ ] Boat drives reliably in `MANUAL` mode in water with zero Pi 5 brownouts.
@@ -74,13 +74,13 @@ Because the catamaran hull and central conveyor belt are already built (or nearl
 4. **Pool Test C — Shoreline-Trap & Fail-Safe Drills:**
    - Place a bottle right against the pool wall and confirm `AVOID_SHORE` overrides `APPROACH`.
    - Test `E-STOP` and Wi-Fi disconnect mid-approach.
-5. **Pool Test D — `CHECK_BIN` & `RETURN_HOME` Drills:**
-   - Verify `outC` pans `+180°`, detects `>70%` filled basket via HSV occlusion, returns cleanly to `0° ± 3°`, homes toward the A3 AprilTag (`36h11`, ID `0`), and stops in `DOCK_WAIT` at `~1.5 m` standoff.
+5. **Pool Test D — Vision Intake Counting & `RETURN_HOME` Drills:**
+   - Verify confirmed `COLLECT` cycles increment `item_count` and `fill_pct` accurately (while unconfirmed/bounced targets do not double-count), reaching `>= 80%` (or `max_items`) sets `BIN_FULL` → homes toward the A3 AprilTag (`36h11`, ID `0`) → stops in `DOCK_WAIT` at `~1.5 m` standoff, and `Empty Bin` resets the gauge to `0%`.
 
 ### Phase 3 Exit Criteria
 - [ ] **10/10** successful wall-avoidance runs with zero collisions.
 - [ ] **$\ge 80\%$** first-pass collection rate on floating bottles/cups in pool tests.
-- [ ] Jam-reverse reflex, `CHECK_BIN` (`>70%` fill detection), and AprilTag `RETURN_HOME` → `DOCK_WAIT` verified.
+- [ ] Jam-reverse reflex, Vision Intake Volume/Count `BIN_FULL` trigger, and AprilTag `RETURN_HOME` → `DOCK_WAIT` verified.
 
 ---
 

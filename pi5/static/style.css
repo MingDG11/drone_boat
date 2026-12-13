@@ -500,7 +500,7 @@ button:active {
   text-align: center;
 }
 
-/* Right Action Cluster (Conveyor + Pan) */
+/* Right Action Cluster (Conveyor) */
 .action-cluster {
   display: grid;
   gap: 0.45rem;

@@ -27,7 +27,6 @@
         <div class="telemetry-chips">
           <span class="chip">EV3 <strong id="val-batt">--.-V</strong></span>
           <span class="chip">Gyro <strong id="val-gyro">0&deg;</strong></span>
-          <span class="chip">Pan <strong id="val-pan">0&deg;</strong></span>
           <span class="chip">Ping <strong id="val-ping">--ms</strong></span>
         </div>
       </div>
@@ -92,7 +91,7 @@
         <span class="chip">L:<strong id="hud-lrpm">0</strong> R:<strong id="hud-rrpm">0</strong> Belt:<strong id="hud-crpm">0</strong></span>
       </div>
 
-      <!-- Right Action Pad: Conveyor + Pan Buttons + Optional Dual Yaw Stick -->
+      <!-- Right Action Pad: Conveyor + Optional Dual Yaw Stick -->
       <div class="pad-right">
         <div id="joystick-right-wrap" class="joystick-wrap" hidden>
           <div id="joystick-right" class="joystick-zone joystick-zone-sm" role="application" aria-label="Steering yaw joystick">
@@ -124,14 +123,6 @@
                      value="85"
                      aria-label="Conveyor belt speed"
                      aria-valuetext="85%">
-            </div>
-          </div>
-
-          <div class="cluster-group">
-            <span class="cluster-label">CAMERA VIEW</span>
-            <div class="seg-row" role="group" aria-label="Camera head view">
-              <button type="button" class="seg-btn active" data-pan="0">FRONT</button>
-              <button type="button" class="seg-btn" data-pan="180">BACK</button>
             </div>
           </div>
         </div>

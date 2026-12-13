@@ -445,7 +445,6 @@ class ClipRecorder:
                         {
                             "file": fname,
                             "utc": datetime.now(timezone.utc).isoformat(),
-                            "pan_deg": round(float(st.get("pan_deg", 0.0)), 1),
                             "gyro_yaw_deg": round(float(st.get("gyro_yaw_deg", 0.0)), 2),
                             "throttle": round(float(st.get("throttle", 0.0)), 2),
                         }

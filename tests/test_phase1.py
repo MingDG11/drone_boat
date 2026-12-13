@@ -25,13 +25,10 @@ from ev3.ev3_daemon import (
     EV3Controller,
     Ev3DevHardwareBackend,
     HardwareBackend,
+    LEFT_MOTOR_SIGN,
     MAX_CONVEYOR_RPM,
     MAX_THRUST_RPM,
-    PAN_HOME_SPEED_PCT,
-    PAN_MAX_DEG,
-    PAN_MIN_DEG,
-    PAN_RAMP_MS,
-    PAN_TURN_SPEED_PCT,
+    RIGHT_MOTOR_SIGN,
     clamp,
 )
 from pi5.autopilot import AutoCommand, AutopilotController
@@ -46,18 +43,9 @@ class FakeEV3Backend(HardwareBackend):
         self._left_duty = 0.0
         self._right_duty = 0.0
         self._conv_duty = 0.0
-        self._pan_deg = 0.0
-        self._pan_target_deg = 0.0
         self._gyro_yaw_deg = 0.0
         self._gyro_rate_dps = 0.0
         self.conveyor_stalled = False
-
-    def home_pan_turret(self) -> bool:
-        self._pan_deg = 0.0
-        return True
-
-    def current_pan_deg(self) -> float:
-        return self._pan_deg
 
     def reset_gyro(self) -> None:
         self._gyro_yaw_deg = 0.0
@@ -68,13 +56,11 @@ class FakeEV3Backend(HardwareBackend):
         self._conv_duty = 0.0
 
     def write_actuators(
-        self, left_duty: float, right_duty: float, conv_duty: float, pan_target_deg: float
+        self, left_duty: float, right_duty: float, conv_duty: float
     ) -> None:
         self._left_duty = clamp(left_duty, -1.0, 1.0)
         self._right_duty = clamp(right_duty, -1.0, 1.0)
         self._conv_duty = clamp(conv_duty, -1.0, 1.0)
-        self._pan_target_deg = clamp(pan_target_deg, PAN_MIN_DEG, PAN_MAX_DEG)
-        self._pan_deg = self._pan_target_deg
 
     def read_sensors(self, dt: float) -> Dict[str, float]:
         return {
@@ -83,7 +69,6 @@ class FakeEV3Backend(HardwareBackend):
             "left_rpm": self._left_duty * MAX_THRUST_RPM,
             "right_rpm": self._right_duty * MAX_THRUST_RPM,
             "conveyor_rpm": 0.0 if self.conveyor_stalled else self._conv_duty * MAX_CONVEYOR_RPM,
-            "pan_deg": self._pan_deg,
             "battery_v": 7.95,
         }
 
@@ -123,32 +108,22 @@ class FakeCameraService:
         }
 
 
-def test_ev3_slew_rate_pan_clamp_and_watchdog() -> None:
+def test_ev3_slew_rate_and_watchdog() -> None:
     backend = FakeEV3Backend()
     ctrl = EV3Controller(backend=backend, drift_check_window_s=0.2)
 
     for i in range(15):
         tel = ctrl.step(dt=0.02, now=1.0 + i * 0.02)
     assert tel.gyro_drift_ok is True
-    assert tel.pan_homed is True
     assert tel.watchdog_tripped is True
 
     ctrl.handle_packet(
-        {"seq": 1, "mode": "MANUAL", "throttle": 1.0, "yaw_rate": 0.0, "conveyor": 1, "pan_deg": 999.0},
+        {"seq": 1, "mode": "MANUAL", "throttle": 1.0, "yaw_rate": 0.0, "conveyor": 1},
         now=2.0,
     )
     tel1 = ctrl.step(dt=0.02, now=2.02)
     assert tel1.watchdog_tripped is False
     assert backend._left_duty <= 0.031
-    assert backend._pan_target_deg == PAN_MAX_DEG
-
-    ctrl.handle_packet({"seq": 2, "mode": "MANUAL", "throttle": 0.0, "yaw_rate": 0.0, "pan_deg": 45.0}, now=2.04)
-    ctrl.step(dt=0.02, now=2.06)
-    assert backend._pan_target_deg == 0.0
-
-    ctrl.handle_packet({"seq": 3, "mode": "MANUAL", "throttle": 0.0, "yaw_rate": 0.0, "pan_deg": -200.0}, now=2.08)
-    ctrl.step(dt=0.02, now=2.10)
-    assert backend._pan_target_deg == PAN_MIN_DEG == 0.0
 
     tel_stale = ctrl.step(dt=0.02, now=3.10)
     assert tel_stale.watchdog_tripped is True
@@ -203,11 +178,17 @@ def test_server_endpoints_ws_estop_and_clips(tmp_path: Path) -> None:
         assert r_idx.status_code == 200
         assert "Waste Drone Boat" in r_idx.text
         assert "Raspberry Pi AI Camera (IMX500)" in r_idx.text
+        assert "val-pan" not in r_idx.text
+        assert "data-pan" not in r_idx.text
+        assert "CAMERA VIEW" not in r_idx.text
 
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
         health_json = r_health.json()
         assert "sim_mode" not in health_json
+        assert "pan_deg" not in health_json["cmd"]
+        assert "pan_deg" not in health_json["ev3"]
+        assert "pan_homed" not in health_json["ev3"]
         assert health_json["camera"]["source"] == "raspberry_pi_ai_camera"
         assert health_json["camera"]["model"] == "imx500"
 
@@ -220,14 +201,12 @@ def test_server_endpoints_ws_estop_and_clips(tmp_path: Path) -> None:
             hello = json.loads(ws.receive_text())
             assert hello["type"] == "telemetry"
 
-            ws.send_text(json.dumps({"throttle": 0.6, "yaw_rate": -0.2, "conveyor": 1, "pan_deg": 45}))
+            ws.send_text(json.dumps({"throttle": 0.6, "yaw_rate": -0.2, "conveyor": 1}))
             msg = json.loads(ws.receive_text())
             assert msg["payload"]["cmd"]["throttle"] == 0.6
-            assert msg["payload"]["cmd"]["pan_deg"] == 0.0
-
-            ws.send_text(json.dumps({"pan_deg": 180}))
-            msg_back = json.loads(ws.receive_text())
-            assert msg_back["payload"]["cmd"]["pan_deg"] == 180.0
+            assert "pan_deg" not in msg["payload"]["cmd"]
+            assert "pan_deg" not in msg["payload"]["ev3"]
+            assert "pan_homed" not in msg["payload"]["ev3"]
 
             ws.send_text(json.dumps({"action": "estop"}))
             estop_msg = json.loads(ws.receive_text())
@@ -328,7 +307,6 @@ class StubAutopilot(AutopilotController):
             throttle=0.35,
             yaw_rate=-0.15,
             conveyor=1,
-            pan_deg=180.0,
             fsm_state="APPROACH",
             status_text="Tracking target",
         )
@@ -377,7 +355,7 @@ def test_manual_auto_toggle_autopilot_hook_and_overrides(tmp_path: Path) -> None
             assert snap["cmd"]["throttle"] == 0.35
             assert snap["cmd"]["yaw_rate"] == -0.15
             assert snap["cmd"]["conveyor"] == 1
-            assert snap["cmd"]["pan_deg"] == 180.0
+            assert "pan_deg" not in snap["cmd"]
             assert snap["ai"]["model_loaded"] is True
             assert snap["ai"]["fsm_state"] == "APPROACH"
 
@@ -640,52 +618,33 @@ def test_camera_service_imx500_rpk_init_order_and_outputs(
         cam.stop()
 
 
-def test_ev3_hardware_backend_port_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+def _install_fake_ev3dev2(monkeypatch: pytest.MonkeyPatch):
     class FakeLargeMotor:
         def __init__(self, address: str) -> None:
             self.port = address
             self.stop_action = None
             self.duty_cycle_sp = 0
+            self.speed = 0.0
 
         def run_direct(self) -> None:
             pass
 
         def stop(self) -> None:
-            pass
-
-    class FakeMediumMotor:
-        def __init__(self, address: str) -> None:
-            self.port = address
-            self.stop_action = None
-            self.ramp_up_sp = 0
-            self.ramp_down_sp = 0
-            self.position = 0
-            self.last_on_speed = None
-            self.last_on_to_pos = None
-
-        def on(self, speed: float) -> None:
-            self.last_on_speed = speed
-
-        def stop(self) -> None:
-            pass
-
-        def on_to_position(self, speed: float, position: int, brake: bool = True, block: bool = False) -> None:
-            self.last_on_to_pos = (speed, position, brake, block)
+            self.duty_cycle_sp = 0
 
     class FakeGyroSensor:
         def __init__(self, address: str) -> None:
             self.port = address
+            self.angle_and_rate = (0, 0)
 
     class FakePowerSupply:
-        pass
+        measured_volts = 7.95
 
     ev3dev2_mod = types.ModuleType("ev3dev2")
     motor_mod = types.ModuleType("ev3dev2.motor")
     motor_mod.LargeMotor = FakeLargeMotor  # type: ignore[attr-defined]
-    motor_mod.MediumMotor = FakeMediumMotor  # type: ignore[attr-defined]
     motor_mod.OUTPUT_A = "outA"  # type: ignore[attr-defined]
     motor_mod.OUTPUT_B = "outB"  # type: ignore[attr-defined]
-    motor_mod.OUTPUT_C = "outC"  # type: ignore[attr-defined]
     motor_mod.OUTPUT_D = "outD"  # type: ignore[attr-defined]
 
     power_mod = types.ModuleType("ev3dev2.power")
@@ -702,6 +661,11 @@ def test_ev3_hardware_backend_port_mapping(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setitem(sys.modules, "ev3dev2.power", power_mod)
     monkeypatch.setitem(sys.modules, "ev3dev2.sensor", sensor_mod)
     monkeypatch.setitem(sys.modules, "ev3dev2.sensor.lego", lego_mod)
+    return FakeLargeMotor, FakeGyroSensor
+
+
+def test_ev3_hardware_backend_port_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeLargeMotor, FakeGyroSensor = _install_fake_ev3dev2(monkeypatch)
 
     backend = Ev3DevHardwareBackend()
     assert isinstance(backend.right_motor, FakeLargeMotor)
@@ -710,25 +674,76 @@ def test_ev3_hardware_backend_port_mapping(monkeypatch: pytest.MonkeyPatch) -> N
     assert backend.left_motor.port == "outD"
     assert isinstance(backend.conv_motor, FakeLargeMotor)
     assert backend.conv_motor.port == "outB"
-    assert isinstance(backend.pan_motor, FakeMediumMotor)
-    assert backend.pan_motor.port == "outC"
+    assert not hasattr(backend, "pan_motor")
     assert isinstance(backend.gyro, FakeGyroSensor)
     assert backend.gyro.port == "in1"
 
     assert backend.right_motor.stop_action == "brake"
     assert backend.left_motor.stop_action == "brake"
     assert backend.conv_motor.stop_action == "brake"
-    assert backend.pan_motor.stop_action == "hold"
-    assert backend.pan_motor.ramp_up_sp == PAN_RAMP_MS
-    assert backend.pan_motor.ramp_down_sp == PAN_RAMP_MS
 
-    monkeypatch.setattr("ev3.ev3_daemon.time.sleep", lambda _s: None)
-    assert PAN_HOME_SPEED_PCT <= 12
-    assert PAN_TURN_SPEED_PCT <= 10
-    assert backend.home_pan_turret() is True
-    assert backend.pan_motor.last_on_speed == -PAN_HOME_SPEED_PCT
-    backend.write_actuators(0.0, 0.0, 0.0, 180.0)
-    assert backend.pan_motor.last_on_to_pos == (PAN_TURN_SPEED_PCT, 180, True, False)
+
+def test_ev3_steering_polarity_wasd_and_joystick(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_ev3dev2(monkeypatch)
+    assert LEFT_MOTOR_SIGN == 1
+    assert RIGHT_MOTOR_SIGN == -1
+
+    backend = Ev3DevHardwareBackend()
+    ctrl = EV3Controller(backend=backend, drift_check_window_s=0.1)
+
+    t = 1.0
+
+    def drive_for(throttle: float, yaw_rate: float, steps: int = 80) -> None:
+        nonlocal t
+        for i in range(steps):
+            t += 0.02
+            ctrl.handle_packet(
+                {"seq": i + 1, "mode": "MANUAL", "throttle": throttle, "yaw_rate": yaw_rate},
+                now=t,
+            )
+            ctrl.step(dt=0.02, now=t)
+
+    # W / Joystick UP -> Forward (left +duty, right -duty, equal magnitude)
+    drive_for(0.75, 0.0)
+    assert backend.left_motor.duty_cycle_sp > 0
+    assert backend.right_motor.duty_cycle_sp < 0
+    assert abs(backend.left_motor.duty_cycle_sp) == abs(backend.right_motor.duty_cycle_sp)
+
+    # S / Joystick DOWN -> Reverse (left -duty, right +duty, equal magnitude)
+    drive_for(-0.65, 0.0)
+    assert backend.left_motor.duty_cycle_sp < 0
+    assert backend.right_motor.duty_cycle_sp > 0
+    assert abs(backend.left_motor.duty_cycle_sp) == abs(backend.right_motor.duty_cycle_sp)
+
+    # D / Joystick RIGHT -> Turn Right (left +duty, right +duty)
+    drive_for(0.0, 0.75)
+    assert backend.left_motor.duty_cycle_sp > 0
+    assert backend.right_motor.duty_cycle_sp > 0
+
+    # A / Joystick LEFT -> Turn Left (left -duty, right -duty)
+    drive_for(0.0, -0.75)
+    assert backend.left_motor.duty_cycle_sp < 0
+    assert backend.right_motor.duty_cycle_sp < 0
+
+    # Diagonal Joystick UP-RIGHT -> both move forward, left faster than right
+    drive_for(0.70, 0.70)
+    assert backend.left_motor.duty_cycle_sp > 0
+    assert backend.right_motor.duty_cycle_sp < 0
+    assert abs(backend.left_motor.duty_cycle_sp) > abs(backend.right_motor.duty_cycle_sp)
+
+    # Diagonal Joystick UP-LEFT -> both move forward, right faster than left
+    drive_for(0.70, -0.70)
+    assert backend.left_motor.duty_cycle_sp > 0
+    assert backend.right_motor.duty_cycle_sp < 0
+    assert abs(backend.right_motor.duty_cycle_sp) > abs(backend.left_motor.duty_cycle_sp)
+
+    # read_sensors normalizes mirrored right motor encoder speed to positive forward RPM
+    backend.left_motor.speed = 360.0
+    backend.right_motor.speed = -360.0
+    sensors = backend.read_sensors(0.02)
+    assert sensors["left_rpm"] == pytest.approx(60.0)
+    assert sensors["right_rpm"] == pytest.approx(60.0)
+    assert "pan_deg" not in sensors
 
 
 def test_ev3_daemon_python35_compatible() -> None:
