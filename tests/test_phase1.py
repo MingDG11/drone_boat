@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import socket
 import sys
 import time
 import types
@@ -22,6 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from ev3.ev3_daemon import (
+    BATTERY_READ_INTERVAL_S,
     EV3Controller,
     Ev3DevHardwareBackend,
     HardwareBackend,
@@ -29,10 +31,17 @@ from ev3.ev3_daemon import (
     MAX_CONVEYOR_RPM,
     MAX_THRUST_RPM,
     RIGHT_MOTOR_SIGN,
+    SLEW_RATE_PER_SEC,
     clamp,
 )
+from pi5 import config as pi5_config
 from pi5.autopilot import AutoCommand, AutopilotController
-from pi5.camera_recorder import CameraService, resolve_imx500_camera_num
+from pi5.camera_recorder import (
+    CameraService,
+    resolve_imx500_camera_num,
+    validate_camera_rotation,
+)
+from pi5.ev3_client import EV3Client
 from pi5.server import create_app
 
 
@@ -117,15 +126,27 @@ def test_ev3_slew_rate_and_watchdog() -> None:
     assert tel.gyro_drift_ok is True
     assert tel.watchdog_tripped is True
 
+    # MANUAL mode responds instantaneously on press and stops instantaneously on release
     ctrl.handle_packet(
         {"seq": 1, "mode": "MANUAL", "throttle": 1.0, "yaw_rate": 0.0, "conveyor": 1},
         now=2.0,
     )
     tel1 = ctrl.step(dt=0.02, now=2.02)
     assert tel1.watchdog_tripped is False
-    assert backend._left_duty <= 0.031
+    assert backend._left_duty == pytest.approx(1.0)
+    assert backend._right_duty == pytest.approx(1.0)
 
-    tel_stale = ctrl.step(dt=0.02, now=3.10)
+    ctrl.handle_packet({"seq": 2, "mode": "MANUAL", "throttle": 0.0, "yaw_rate": 0.0}, now=2.04)
+    ctrl.step(dt=0.02, now=2.06)
+    assert backend._left_duty == 0.0
+    assert backend._right_duty == 0.0
+
+    # AUTO mode keeps smooth slew-rate limiting
+    ctrl.handle_packet({"seq": 3, "mode": "AUTO", "throttle": 1.0, "yaw_rate": 0.0}, now=2.08)
+    ctrl.step(dt=0.02, now=2.10)
+    assert backend._left_duty <= SLEW_RATE_PER_SEC * 0.02 + 0.001
+
+    tel_stale = ctrl.step(dt=0.02, now=3.15)
     assert tel_stale.watchdog_tripped is True
     assert backend._left_duty == 0.0
     assert backend._right_duty == 0.0
@@ -618,6 +639,125 @@ def test_camera_service_imx500_rpk_init_order_and_outputs(
         cam.stop()
 
 
+def test_camera_service_upside_down_180_hw_transform_and_sw_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert pi5_config.CAMERA_ROTATION == 180
+    with pytest.raises(ValueError, match="Unsupported CAMERA_ROTATION"):
+        validate_camera_rotation(90)
+
+    # Asymmetric frame: bright red 8x8 patch ONLY in top-left corner (0:8, 0:8)
+    asymmetric_rgb = np.zeros((48, 64, 3), dtype=np.uint8)
+    asymmetric_rgb[0:8, 0:8, 0] = 255
+
+    class FakeTransform:
+        def __init__(self, hflip: int = 0, vflip: int = 0) -> None:
+            self.hflip = hflip
+            self.vflip = vflip
+
+    class FakeRequest:
+        def make_array(self, name: str) -> np.ndarray:
+            return asymmetric_rgb
+
+        def get_metadata(self) -> Dict[str, Any]:
+            return {"ts": 1}
+
+        def release(self) -> None:
+            pass
+
+    class FakePicamera2:
+        last_instance: Any = None
+
+        def __init__(self, camera_num: int = 0) -> None:
+            self.camera_num = camera_num
+            self.configured_cfg: Dict[str, Any] = {}
+            FakePicamera2.last_instance = self
+
+        @staticmethod
+        def global_camera_info() -> List[Dict[str, Any]]:
+            return [{"Num": 1, "Model": "imx500"}]
+
+        def create_video_configuration(self, **kwargs: Any) -> Dict[str, Any]:
+            return kwargs
+
+        def configure(self, cfg: Dict[str, Any]) -> None:
+            self.configured_cfg = cfg
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def capture_request(self) -> FakeRequest:
+            return FakeRequest()
+
+    fake_picamera2_mod = types.ModuleType("picamera2")
+    fake_picamera2_mod.Picamera2 = FakePicamera2  # type: ignore[attr-defined]
+    fake_libcamera_mod = types.ModuleType("libcamera")
+    fake_libcamera_mod.Transform = FakeTransform  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "picamera2", fake_picamera2_mod)
+    monkeypatch.setitem(sys.modules, "libcamera", fake_libcamera_mod)
+
+    # 1. Hardware transform path (rotation=180 -> Transform(hflip=1, vflip=1), no double-rotate)
+    cam_hw = CameraService(width=64, height=48, fps=30.0, rotation=180)
+    cam_hw.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not cam_hw.get_latest_jpeg() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        picam = FakePicamera2.last_instance
+        tf = picam.configured_cfg["transform"]
+        assert tf.hflip == 1
+        assert tf.vflip == 1
+        info = cam_hw.get_info()
+        assert info["rotation"] == 180
+        assert info["hw_transform"] is True
+
+        decoded = np.array(Image.open(io.BytesIO(cam_hw.get_latest_jpeg())))
+        assert decoded[4, 4, 0] > 200
+        assert decoded[43, 59, 0] < 50
+    finally:
+        cam_hw.stop()
+
+    # 2. Upright path (rotation=0 -> Transform(hflip=0, vflip=0))
+    cam_upright = CameraService(width=64, height=48, fps=30.0, rotation=0)
+    cam_upright.start()
+    try:
+        tf_up = FakePicamera2.last_instance.configured_cfg["transform"]
+        assert tf_up.hflip == 0
+        assert tf_up.vflip == 0
+        assert cam_upright.get_info()["rotation"] == 0
+        assert cam_upright.get_info()["hw_transform"] is True
+    finally:
+        cam_upright.stop()
+
+    # 3. Software fallback path (libcamera missing -> rotates 180 deg in software)
+    monkeypatch.setitem(sys.modules, "libcamera", None)  # type: ignore[arg-type]
+    cam_sw = CameraService(width=64, height=48, fps=30.0, rotation=180)
+    cam_sw.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not cam_sw.get_latest_jpeg() and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        picam_sw = FakePicamera2.last_instance
+        assert "transform" not in picam_sw.configured_cfg
+        info_sw = cam_sw.get_info()
+        assert info_sw["rotation"] == 180
+        assert info_sw["hw_transform"] is False
+
+        decoded_sw = np.array(Image.open(io.BytesIO(cam_sw.get_latest_jpeg())))
+        assert decoded_sw[4, 4, 0] < 50
+        assert decoded_sw[43, 59, 0] > 200
+    finally:
+        cam_sw.stop()
+
+
 def _install_fake_ev3dev2(monkeypatch: pytest.MonkeyPatch):
     class FakeLargeMotor:
         def __init__(self, address: str) -> None:
@@ -625,12 +765,15 @@ def _install_fake_ev3dev2(monkeypatch: pytest.MonkeyPatch):
             self.stop_action = None
             self.duty_cycle_sp = 0
             self.speed = 0.0
+            self.run_direct_calls = 0
+            self.stop_calls = 0
 
         def run_direct(self) -> None:
-            pass
+            self.run_direct_calls += 1
 
         def stop(self) -> None:
             self.duty_cycle_sp = 0
+            self.stop_calls += 1
 
     class FakeGyroSensor:
         def __init__(self, address: str) -> None:
@@ -638,7 +781,13 @@ def _install_fake_ev3dev2(monkeypatch: pytest.MonkeyPatch):
             self.angle_and_rate = (0, 0)
 
     class FakePowerSupply:
-        measured_volts = 7.95
+        def __init__(self) -> None:
+            self.volts_reads = 0
+
+        @property
+        def measured_volts(self) -> float:
+            self.volts_reads += 1
+            return 7.95
 
     ev3dev2_mod = types.ModuleType("ev3dev2")
     motor_mod = types.ModuleType("ev3dev2.motor")
@@ -668,10 +817,10 @@ def test_ev3_hardware_backend_port_mapping(monkeypatch: pytest.MonkeyPatch) -> N
     FakeLargeMotor, FakeGyroSensor = _install_fake_ev3dev2(monkeypatch)
 
     backend = Ev3DevHardwareBackend()
-    assert isinstance(backend.right_motor, FakeLargeMotor)
-    assert backend.right_motor.port == "outA"
     assert isinstance(backend.left_motor, FakeLargeMotor)
-    assert backend.left_motor.port == "outD"
+    assert backend.left_motor.port == "outA"
+    assert isinstance(backend.right_motor, FakeLargeMotor)
+    assert backend.right_motor.port == "outD"
     assert isinstance(backend.conv_motor, FakeLargeMotor)
     assert backend.conv_motor.port == "outB"
     assert not hasattr(backend, "pan_motor")
@@ -703,39 +852,35 @@ def test_ev3_steering_polarity_wasd_and_joystick(monkeypatch: pytest.MonkeyPatch
             )
             ctrl.step(dt=0.02, now=t)
 
-    # W / Joystick UP -> Forward (left +duty, right -duty, equal magnitude)
-    drive_for(0.75, 0.0)
-    assert backend.left_motor.duty_cycle_sp > 0
-    assert backend.right_motor.duty_cycle_sp < 0
-    assert abs(backend.left_motor.duty_cycle_sp) == abs(backend.right_motor.duty_cycle_sp)
+    # W / Joystick UP -> 100% Forward (outA +100, outD -100)
+    drive_for(1.0, 0.0)
+    assert backend.left_motor.duty_cycle_sp == 100
+    assert backend.right_motor.duty_cycle_sp == -100
 
-    # S / Joystick DOWN -> Reverse (left -duty, right +duty, equal magnitude)
-    drive_for(-0.65, 0.0)
-    assert backend.left_motor.duty_cycle_sp < 0
-    assert backend.right_motor.duty_cycle_sp > 0
-    assert abs(backend.left_motor.duty_cycle_sp) == abs(backend.right_motor.duty_cycle_sp)
+    # S / Joystick DOWN -> 100% Reverse (outA -100, outD +100)
+    drive_for(-1.0, 0.0)
+    assert backend.left_motor.duty_cycle_sp == -100
+    assert backend.right_motor.duty_cycle_sp == 100
 
-    # D / Joystick RIGHT -> Turn Right (left +duty, right +duty)
-    drive_for(0.0, 0.75)
-    assert backend.left_motor.duty_cycle_sp > 0
-    assert backend.right_motor.duty_cycle_sp > 0
+    # D / Joystick RIGHT -> 100% Turn Right (outA +100, outD +100)
+    drive_for(0.0, 1.0)
+    assert backend.left_motor.duty_cycle_sp == 100
+    assert backend.right_motor.duty_cycle_sp == 100
 
-    # A / Joystick LEFT -> Turn Left (left -duty, right -duty)
-    drive_for(0.0, -0.75)
-    assert backend.left_motor.duty_cycle_sp < 0
-    assert backend.right_motor.duty_cycle_sp < 0
+    # A / Joystick LEFT -> 100% Turn Left (outA -100, outD -100)
+    drive_for(0.0, -1.0)
+    assert backend.left_motor.duty_cycle_sp == -100
+    assert backend.right_motor.duty_cycle_sp == -100
 
     # Diagonal Joystick UP-RIGHT -> both move forward, left faster than right
-    drive_for(0.70, 0.70)
-    assert backend.left_motor.duty_cycle_sp > 0
-    assert backend.right_motor.duty_cycle_sp < 0
-    assert abs(backend.left_motor.duty_cycle_sp) > abs(backend.right_motor.duty_cycle_sp)
+    drive_for(0.70, 0.50)
+    assert backend.left_motor.duty_cycle_sp == 100
+    assert backend.right_motor.duty_cycle_sp == -20
 
     # Diagonal Joystick UP-LEFT -> both move forward, right faster than left
-    drive_for(0.70, -0.70)
-    assert backend.left_motor.duty_cycle_sp > 0
-    assert backend.right_motor.duty_cycle_sp < 0
-    assert abs(backend.right_motor.duty_cycle_sp) > abs(backend.left_motor.duty_cycle_sp)
+    drive_for(0.70, -0.50)
+    assert backend.left_motor.duty_cycle_sp == 20
+    assert backend.right_motor.duty_cycle_sp == -100
 
     # read_sensors normalizes mirrored right motor encoder speed to positive forward RPM
     backend.left_motor.speed = 360.0
@@ -744,6 +889,70 @@ def test_ev3_steering_polarity_wasd_and_joystick(monkeypatch: pytest.MonkeyPatch
     assert sensors["left_rpm"] == pytest.approx(60.0)
     assert sensors["right_rpm"] == pytest.approx(60.0)
     assert "pan_deg" not in sensors
+
+
+def test_ev3_instant_wakeup_and_sysfs_optimization(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_ev3dev2(monkeypatch)
+    backend = Ev3DevHardwareBackend()
+
+    # 1. write_actuators deduplicates identical motor commands and stops cleanly once
+    backend.write_actuators(1.0, 1.0, 0.0)
+    assert backend.left_motor.run_direct_calls == 1
+    assert backend.right_motor.run_direct_calls == 1
+    assert backend.conv_motor.stop_calls == 1
+
+    backend.write_actuators(1.0, 1.0, 0.0)
+    assert backend.left_motor.run_direct_calls == 1
+    assert backend.right_motor.run_direct_calls == 1
+    assert backend.conv_motor.stop_calls == 1
+
+    backend.write_actuators(0.0, 0.0, 0.0)
+    assert backend.left_motor.stop_calls == 1
+    assert backend.right_motor.stop_calls == 1
+
+    backend.write_actuators(0.0, 0.0, 0.0)
+    assert backend.left_motor.stop_calls == 1
+    assert backend.right_motor.stop_calls == 1
+
+    backend.write_actuators(-1.0, -1.0, 0.5)
+    assert backend.left_motor.run_direct_calls == 2
+    assert backend.right_motor.run_direct_calls == 2
+    assert backend.conv_motor.run_direct_calls == 1
+
+    # 2. read_sensors caches battery voltage across rapid 20 ms ticks
+    for _ in range(10):
+        backend.read_sensors(0.02)
+    assert backend.power.volts_reads == 1
+    backend.read_sensors(BATTERY_READ_INTERVAL_S)
+    assert backend.power.volts_reads == 2
+
+    # 3. EV3Client wakes up immediately on set_command instead of waiting 66.7 ms
+    rx_packets: List[Dict[str, Any]] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    client = EV3Client(host="127.0.0.1", port=port)
+    client.start()
+    try:
+        # Consume initial packet so _loop enters its 66.7 ms wait
+        data, addr = srv.recvfrom(4096)
+        srv.sendto(json.dumps({"seq_ack": 1}).encode("utf-8"), addr)
+        time.sleep(0.01)
+
+        t0 = time.monotonic()
+        client.set_command(throttle=1.0)
+        data2, addr2 = srv.recvfrom(4096)
+        elapsed = time.monotonic() - t0
+        rx_packets.append(json.loads(data2.decode("utf-8")))
+        srv.sendto(json.dumps({"seq_ack": rx_packets[-1]["seq"]}).encode("utf-8"), addr2)
+
+        assert rx_packets[-1]["throttle"] == 1.0
+        assert elapsed < 0.05
+    finally:
+        client.stop()
+        srv.close()
 
 
 def test_ev3_daemon_python35_compatible() -> None:

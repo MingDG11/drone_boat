@@ -23,4 +23,5 @@ CAMERA_MODEL = os.getenv("CAMERA_MODEL", "imx500")
 _CAMERA_NUM_RAW = os.getenv("CAMERA_NUM", "").strip()
 CAMERA_NUM = int(_CAMERA_NUM_RAW) if _CAMERA_NUM_RAW else None
 CAMERA_FPS = float(os.getenv("CAMERA_FPS", "15.0"))
+CAMERA_ROTATION = int(os.getenv("CAMERA_ROTATION", "180"))
 IMX500_RPK_PATH = os.getenv("IMX500_RPK_PATH", "").strip() or None

@@ -223,6 +223,7 @@ class BoatRuntimeState:
                 "rpk_name": None,
                 "width": config.FRAME_WIDTH,
                 "height": config.FRAME_HEIGHT,
+                "rotation": config.CAMERA_ROTATION,
                 "ready": bool(self.camera.get_latest_jpeg()) and frame_age_s <= 1.0,
                 "error": None,
             }

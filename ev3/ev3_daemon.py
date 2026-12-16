@@ -3,10 +3,11 @@
 import argparse
 import json
 import logging
+import select
 import signal
 import socket
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 logging.basicConfig(
     level=logging.INFO,
@@ -14,8 +15,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ev3_daemon")
 
-SLEW_RATE_PER_SEC = 1.5  # Smooth thrust ramp for 36 in x 19 in catamaran inertia
+SLEW_RATE_PER_SEC = 1.5  # Smooth thrust ramp for 36 in x 19 in catamaran inertia (AUTO mode)
 USB_WATCHDOG_S = 1.0
+BATTERY_READ_INTERVAL_S = 1.0
 MAX_THRUST_RPM = 170.0
 MAX_CONVEYOR_RPM = 150.0
 DEFAULT_CONVEYOR_SPEED = 0.85
@@ -129,12 +131,20 @@ class Ev3DevHardwareBackend(HardwareBackend):
         from ev3dev2.sensor import INPUT_1
         from ev3dev2.sensor.lego import GyroSensor
 
-        self.right_motor = LargeMotor(OUTPUT_A)
-        self.left_motor = LargeMotor(OUTPUT_D)
+        self.left_motor = LargeMotor(OUTPUT_A)
+        self.right_motor = LargeMotor(OUTPUT_D)
         self.conv_motor = LargeMotor(OUTPUT_B)
         self.gyro = GyroSensor(INPUT_1)
         self.power = PowerSupply()
         self._gyro_offset = 0.0
+        self._last_left_sp = None  # type: Optional[int]
+        self._last_right_sp = None  # type: Optional[int]
+        self._last_conv_sp = None  # type: Optional[int]
+        self._left_running = False
+        self._right_running = False
+        self._conv_running = False
+        self._cached_battery_v = None  # type: Optional[float]
+        self._battery_age_s = BATTERY_READ_INTERVAL_S
 
         for m in (self.left_motor, self.right_motor, self.conv_motor):
             m.stop_action = "brake"
@@ -143,23 +153,34 @@ class Ev3DevHardwareBackend(HardwareBackend):
         angle, _ = self.gyro.angle_and_rate
         self._gyro_offset = float(angle)
 
+    def _apply_motor_sp(
+        self, motor: Any, sp: int, last_sp: Optional[int], running: bool
+    ) -> Tuple[Optional[int], bool]:
+        if sp == 0:
+            if running or last_sp != 0:
+                motor.stop()
+            return 0, False
+        if sp != last_sp or not running:
+            motor.duty_cycle_sp = sp
+            motor.run_direct()
+        return sp, True
+
     def write_actuators(
         self, left_duty: float, right_duty: float, conv_duty: float
     ) -> None:
-        left_hw = clamp(left_duty, -1.0, 1.0) * LEFT_MOTOR_SIGN
-        right_hw = clamp(right_duty, -1.0, 1.0) * RIGHT_MOTOR_SIGN
+        left_sp = int(round(clamp(left_duty, -1.0, 1.0) * LEFT_MOTOR_SIGN * 100))
+        right_sp = int(round(clamp(right_duty, -1.0, 1.0) * RIGHT_MOTOR_SIGN * 100))
+        conv_sp = 0 if abs(conv_duty) < 0.02 else int(round(clamp(conv_duty, -1.0, 1.0) * 100))
 
-        self.left_motor.duty_cycle_sp = int(round(left_hw * 100))
-        self.left_motor.run_direct()
-
-        self.right_motor.duty_cycle_sp = int(round(right_hw * 100))
-        self.right_motor.run_direct()
-
-        if abs(conv_duty) < 0.02:
-            self.conv_motor.stop()
-        else:
-            self.conv_motor.duty_cycle_sp = int(round(clamp(conv_duty, -1.0, 1.0) * 100))
-            self.conv_motor.run_direct()
+        self._last_left_sp, self._left_running = self._apply_motor_sp(
+            self.left_motor, left_sp, self._last_left_sp, self._left_running
+        )
+        self._last_right_sp, self._right_running = self._apply_motor_sp(
+            self.right_motor, right_sp, self._last_right_sp, self._right_running
+        )
+        self._last_conv_sp, self._conv_running = self._apply_motor_sp(
+            self.conv_motor, conv_sp, self._last_conv_sp, self._conv_running
+        )
 
     def stop_all(self) -> None:
         for m in (self.left_motor, self.right_motor, self.conv_motor):
@@ -167,16 +188,26 @@ class Ev3DevHardwareBackend(HardwareBackend):
                 m.stop()
             except Exception:
                 pass
+        self._last_left_sp = None
+        self._last_right_sp = None
+        self._last_conv_sp = None
+        self._left_running = False
+        self._right_running = False
+        self._conv_running = False
 
     def read_sensors(self, dt: float) -> Dict[str, float]:
         angle, rate = self.gyro.angle_and_rate
+        self._battery_age_s += dt
+        if self._cached_battery_v is None or self._battery_age_s >= BATTERY_READ_INTERVAL_S:
+            self._cached_battery_v = float(self.power.measured_volts)
+            self._battery_age_s = 0.0
         return {
             "gyro_yaw_deg": (float(angle) - self._gyro_offset) % 360.0,
             "gyro_rate_dps": float(rate),
             "left_rpm": float(self.left_motor.speed) * LEFT_MOTOR_SIGN * 60.0 / 360.0,
             "right_rpm": float(self.right_motor.speed) * RIGHT_MOTOR_SIGN * 60.0 / 360.0,
             "conveyor_rpm": float(self.conv_motor.speed) * 60.0 / 360.0,
-            "battery_v": float(self.power.measured_volts),
+            "battery_v": self._cached_battery_v,
         }
 
 
@@ -299,15 +330,19 @@ class EV3Controller:
             pid_yaw = clamp(0.018 * err - 0.004 * gyro_rate, -0.35, 0.35)
         else:
             self._heading_lock_deg = None
-            pid_yaw = yaw_cmd * 0.75
+            pid_yaw = yaw_cmd
 
         target_left = clamp(self.cmd.throttle + pid_yaw, -1.0, 1.0)
         target_right = clamp(self.cmd.throttle - pid_yaw, -1.0, 1.0)
 
-        # Smooth PWM slew-rate limiting for 36 in x 19 in hull inertia
-        max_delta = SLEW_RATE_PER_SEC * dt
-        self._left_duty += clamp(target_left - self._left_duty, -max_delta, max_delta)
-        self._right_duty += clamp(target_right - self._right_duty, -max_delta, max_delta)
+        # Instant response in MANUAL (and instant zero-stop); smooth slew ramp in AUTO
+        if self.cmd.mode == "MANUAL" or (abs(target_left) < 0.02 and abs(target_right) < 0.02):
+            self._left_duty = target_left
+            self._right_duty = target_right
+        else:
+            max_delta = SLEW_RATE_PER_SEC * dt
+            self._left_duty += clamp(target_left - self._left_duty, -max_delta, max_delta)
+            self._right_duty += clamp(target_right - self._right_duty, -max_delta, max_delta)
 
         # Prop stall detection
         if abs(self.cmd.throttle) > 0.25 and (
@@ -398,10 +433,14 @@ def run_udp_server(host: str, port: int) -> None:
     signal.signal(signal.SIGINT, _stop_handler)
     signal.signal(signal.SIGTERM, _stop_handler)
 
-    dt = 0.02
+    target_dt = 0.02
+    last_step_time = time.monotonic()
     try:
         while running:
             loop_start = time.monotonic()
+            actual_dt = clamp(loop_start - last_step_time, 0.005, 0.25)
+            last_step_time = loop_start
+
             while True:
                 try:
                     data, addr = sock.recvfrom(4096)
@@ -416,10 +455,14 @@ def run_udp_server(host: str, port: int) -> None:
                 except Exception as exc:
                     logger.warning("Invalid UDP packet: %s", exc)
 
-            controller.step(dt=dt, now=loop_start)
+            controller.step(dt=actual_dt, now=loop_start)
             elapsed = time.monotonic() - loop_start
-            if elapsed < dt:
-                time.sleep(dt - elapsed)
+            remaining = target_dt - elapsed
+            if remaining > 0.0:
+                try:
+                    select.select([sock], [], [], remaining)
+                except (OSError, ValueError):
+                    break
     finally:
         backend.stop_all()
         sock.close()

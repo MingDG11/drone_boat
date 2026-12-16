@@ -189,8 +189,10 @@
     const frameAge = Number(t.frame_age_s ?? 999);
     const camModel = String(cam.model || "imx500").toUpperCase();
     const camMode = cam.rpk_loaded ? (cam.rpk_name || "RPK") : "Raw RGB";
+    const camRot = Number(cam.rotation || 0);
+    const camRotLabel = camRot !== 0 ? ` \u2022 ${camRot}\u00B0` : "";
     const camStatus = cam.error ? "FAULT" : (cam.ready && frameAge <= 1.0 ? "LIVE" : "WAIT");
-    const sourceText = `Pi AI Camera (${camModel}) \u2022 ${camMode} \u2022 ${camStatus}`;
+    const sourceText = `Pi AI Camera (${camModel}) \u2022 ${camMode}${camRotLabel} \u2022 ${camStatus}`;
     if (camSourceInfo && sourceText !== lastCamSourceText) {
       lastCamSourceText = sourceText;
       camSourceInfo.textContent = sourceText;
@@ -363,10 +365,10 @@
   function syncKeyboardDrive(isUserInput = true) {
     let t = 0;
     let y = 0;
-    if (pressedKeys.has("w") || pressedKeys.has("arrowup")) t += 0.75;
-    if (pressedKeys.has("s") || pressedKeys.has("arrowdown")) t -= 0.65;
-    if (pressedKeys.has("d") || pressedKeys.has("arrowright")) y += 0.75;
-    if (pressedKeys.has("a") || pressedKeys.has("arrowleft")) y -= 0.75;
+    if (pressedKeys.has("w") || pressedKeys.has("arrowup")) t += 1.0;
+    if (pressedKeys.has("s") || pressedKeys.has("arrowdown")) t -= 1.0;
+    if (pressedKeys.has("d") || pressedKeys.has("arrowright")) y += 1.0;
+    if (pressedKeys.has("a") || pressedKeys.has("arrowleft")) y -= 1.0;
 
     document.querySelectorAll(".keycap[data-key]").forEach((el) => {
       const k = el.getAttribute("data-key");

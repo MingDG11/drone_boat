@@ -23,6 +23,29 @@ logger = logging.getLogger("camera_recorder")
 CLIP_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_DOMAINS = {"LAKE", "POOL"}
 VALID_SCENARIOS = {"TRASH", "SHORE", "EMPTY"}
+VALID_CAMERA_ROTATIONS = {0, 180}
+
+
+def validate_camera_rotation(rotation: int) -> int:
+    """Validate supported sensor orientation angles (0 upright or 180 upside down)."""
+    norm = int(rotation) % 360
+    if norm not in VALID_CAMERA_ROTATIONS:
+        raise ValueError(
+            f"Unsupported CAMERA_ROTATION: {rotation}. Supported values are 0 or 180."
+        )
+    return norm
+
+
+def build_libcamera_transform(rotation: int) -> Any:
+    """Build libcamera.Transform for 0 or 180 deg mount, or None if libcamera is unavailable."""
+    norm = validate_camera_rotation(rotation)
+    try:
+        from libcamera import Transform  # type: ignore
+    except ImportError:
+        return None
+    if norm == 180:
+        return Transform(hflip=1, vflip=1)
+    return Transform(hflip=0, vflip=0)
 
 
 def validate_clip_id(clip_id: str) -> str:
@@ -75,10 +98,12 @@ def resolve_imx500_camera_num(
     )
 
 
-def encode_rgb_frame_to_jpeg(arr: Any, quality: int = 85) -> bytes:
+def encode_rgb_frame_to_jpeg(arr: Any, quality: int = 85, rotate_180: bool = False) -> bytes:
     """Validate an (H, W, 3) RGB uint8 frame array and encode it as JPEG bytes."""
     assert arr.ndim == 3 and arr.shape[2] == 3, f"Expected (H, W, 3) RGB frame, got shape {arr.shape}"
     img = Image.fromarray(arr, mode="RGB")
+    if rotate_180:
+        img = img.transpose(getattr(Image, "Transpose", Image).ROTATE_180)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
@@ -96,6 +121,7 @@ class CameraService:
         target_model: str = config.CAMERA_MODEL,
         camera_num: Optional[int] = config.CAMERA_NUM,
         rpk_path: Optional[str] = config.IMX500_RPK_PATH,
+        rotation: int = config.CAMERA_ROTATION,
     ) -> None:
         self.width = width
         self.height = height
@@ -103,12 +129,14 @@ class CameraService:
         self.target_model = target_model
         self.requested_camera_num = camera_num
         self.rpk_path = rpk_path
+        self.rotation = validate_camera_rotation(rotation)
 
         self._imx500: Any = None
         self._picam2: Any = None
         self._camera_num: Optional[int] = None
         self._camera_model: str = target_model
         self._rpk_loaded: bool = False
+        self._hw_transform_applied: bool = False
         self._last_error: Optional[str] = None
 
         self._lock = threading.Lock()
@@ -164,10 +192,17 @@ class CameraService:
         try:
             # In libcamera/Picamera2, 'BGR888' delivers [R, G, B] byte order in memory
             # for Pillow Image.fromarray(..., mode="RGB") and TensorFlow RGB tensors.
-            cfg = self._picam2.create_video_configuration(
-                main={"size": (self.width, self.height), "format": "BGR888"},
-                buffer_count=4,
-            )
+            transform = build_libcamera_transform(self.rotation)
+            video_cfg_kwargs: Dict[str, Any] = {
+                "main": {"size": (self.width, self.height), "format": "BGR888"},
+                "buffer_count": 4,
+            }
+            if transform is not None:
+                video_cfg_kwargs["transform"] = transform
+                self._hw_transform_applied = True
+            else:
+                self._hw_transform_applied = False
+            cfg = self._picam2.create_video_configuration(**video_cfg_kwargs)
             self._picam2.configure(cfg)
             self._picam2.start()
         except Exception:
@@ -177,6 +212,7 @@ class CameraService:
                 pass
             self._picam2 = None
             self._imx500 = None
+            self._hw_transform_applied = False
             raise
 
         with self._lock:
@@ -201,6 +237,7 @@ class CameraService:
                 pass
             self._picam2 = None
         self._imx500 = None
+        self._hw_transform_applied = False
 
     def get_latest_jpeg(self) -> bytes:
         with self._lock:
@@ -236,6 +273,8 @@ class CameraService:
                 "rpk_name": Path(self.rpk_path).name if self.rpk_path else None,
                 "width": self.width,
                 "height": self.height,
+                "rotation": self.rotation,
+                "hw_transform": self._hw_transform_applied,
                 "ready": bool(self._latest_jpeg) and age <= 1.0,
                 "error": self._last_error,
             }
@@ -259,7 +298,11 @@ class CameraService:
                     except Exception:
                         outputs = None
 
-                jpeg = encode_rgb_frame_to_jpeg(arr, quality=85)
+                jpeg = encode_rgb_frame_to_jpeg(
+                    arr,
+                    quality=85,
+                    rotate_180=(self.rotation == 180 and not self._hw_transform_applied),
+                )
 
                 with self._lock:
                     self._latest_jpeg = jpeg

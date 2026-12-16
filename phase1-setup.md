@@ -55,7 +55,7 @@ python3 ev3_daemon.py --host 0.0.0.0 --port 5005
 ssh ridzuanazam@192.168.50.1
 ```
 ```bash
-# Inside Pi 5 -> Start FastAPI server
+# Inside Pi 5 -> Start FastAPI server (CAMERA_ROTATION defaults to 180 for upside-down mount; pass CAMERA_ROTATION=0 if upright)
 cd ~/dev/drone_boat
 EV3_HOST=10.42.0.2 .venv/bin/python -m uvicorn pi5.server:app --host 0.0.0.0 --port 8000
 ```
@@ -69,7 +69,7 @@ EV3_HOST=10.42.0.2 .venv/bin/python -m uvicorn pi5.server:app --host 0.0.0.0 --p
    - *Phone tip:* Turn **Mobile Data OFF** (or tap *"Stay connected without internet"*) so your phone doesn't auto-switch off the offline boat Wi-Fi.
 2. **Open the Cockpit:** Go to **`http://192.168.50.1:8000`** in your browser.
 3. **Pre-Drive Check:**
-   - Confirm **`EV3 LINKED`** badge is **green** and the live camera feed is showing.
+   - Confirm **`EV3 LINKED`** badge is **green** and the live camera feed is upright (`CAMERA_ROTATION=180` is enabled by default for the upside-down IMX500 mount; set `CAMERA_ROTATION=0` if mounted upright later).
    - Point the boat straight, keep it still, and tap **Settings → `Zero Gyro`**.
 4. **Drive & Control:**
    - **Steer:** Joystick or **`WASD`** keys (`W`/Up = Forward, `S`/Down = Reverse, `D`/Right = Turn Right, `A`/Left = Turn Left).
@@ -88,13 +88,13 @@ Keep the **Pi 5 battery (Rail A)** and **EV3 battery (Rail B)** completely separ
 
 | EV3 Port | Hardware | Function |
 | :--- | :--- | :--- |
-| **`outA`** | Large Motor | **Right Hull** thrust (`RIGHT_MOTOR_SIGN = -1` inverted in `ev3_daemon.py`) |
-| **`outD`** | Large Motor | **Left Hull** thrust (`LEFT_MOTOR_SIGN = 1`) |
+| **`outA`** | Large Motor | **Left Hull** thrust (`LEFT_MOTOR_SIGN = 1`) |
+| **`outD`** | Large Motor | **Right Hull** thrust (`RIGHT_MOTOR_SIGN = -1` inverted in `ev3_daemon.py`) |
 | **`outB`** | Large Motor | **Central Conveyor** belt (speed adjustable `20%–100%`) |
 | **`in1`** | Gyro Sensor | Boat heading & drift check |
 
 > [!NOTE]
-> `outA` (Right Hull) polarity is inverted in software (`RIGHT_MOTOR_SIGN = -1` in `ev3/ev3_daemon.py`) so WASD keys and both joystick modes map consistently (`W`/Up = Forward, `S`/Down = Reverse, `D`/Right = Turn Right, `A`/Left = Turn Left).
+> `outD` (Right Hull) polarity is inverted in software (`RIGHT_MOTOR_SIGN = -1` in `ev3/ev3_daemon.py`) and keyboard `WASD` + yaw gain are scaled to `100%` so both WASD keys and joystick modes map consistently at full speed (`W`/Up = Forward, `S`/Down = Reverse, `D`/Right = Turn Right, `A`/Left = Turn Left).
 
 ---
 

@@ -21,6 +21,7 @@ class EV3Client:
         self.host = host
         self.port = port
         self._lock = threading.Lock()
+        self._wakeup = threading.Event()
         self._seq = 0
         self._running = False
         self._thread: threading.Thread | None = None
@@ -54,7 +55,7 @@ class EV3Client:
         if self._running:
             return
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.settimeout(0.05)
+        self._sock.settimeout(0.02)
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="ev3-udp", daemon=True)
         self._thread.start()
@@ -62,6 +63,7 @@ class EV3Client:
     def stop(self) -> None:
         self._running = False
         self.set_command(throttle=0.0, yaw_rate=0.0, conveyor=0)
+        self._wakeup.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
         if self._sock is not None:
@@ -80,19 +82,38 @@ class EV3Client:
         conveyor_speed: float | None = None,
         gyro_reset: bool | None = None,
     ) -> None:
+        changed = False
         with self._lock:
-            if mode is not None:
+            if mode is not None and self._cmd["mode"] != mode:
                 self._cmd["mode"] = mode
+                changed = True
             if throttle is not None:
-                self._cmd["throttle"] = max(-1.0, min(1.0, float(throttle)))
+                val = max(-1.0, min(1.0, float(throttle)))
+                if val != self._cmd["throttle"]:
+                    self._cmd["throttle"] = val
+                    changed = True
             if yaw_rate is not None:
-                self._cmd["yaw_rate"] = max(-1.0, min(1.0, float(yaw_rate)))
+                val = max(-1.0, min(1.0, float(yaw_rate)))
+                if val != self._cmd["yaw_rate"]:
+                    self._cmd["yaw_rate"] = val
+                    changed = True
             if conveyor is not None:
-                self._cmd["conveyor"] = max(-1, min(1, int(conveyor)))
+                val_i = max(-1, min(1, int(conveyor)))
+                if val_i != self._cmd["conveyor"]:
+                    self._cmd["conveyor"] = val_i
+                    changed = True
             if conveyor_speed is not None:
-                self._cmd["conveyor_speed"] = max(0.20, min(1.0, float(conveyor_speed)))
+                val = max(0.20, min(1.0, float(conveyor_speed)))
+                if val != self._cmd["conveyor_speed"]:
+                    self._cmd["conveyor_speed"] = val
+                    changed = True
             if gyro_reset is not None:
-                self._cmd["gyro_reset"] = bool(gyro_reset)
+                flag = bool(gyro_reset)
+                if flag or flag != self._cmd["gyro_reset"]:
+                    self._cmd["gyro_reset"] = flag
+                    changed = True
+        if changed:
+            self._wakeup.set()
 
     def get_telemetry(self) -> Dict[str, Any]:
         with self._lock:
@@ -107,6 +128,7 @@ class EV3Client:
         while self._running:
             tick_start = time.monotonic()
             with self._lock:
+                self._wakeup.clear()
                 self._seq += 1
                 pkt = {
                     "seq": self._seq,
@@ -127,4 +149,4 @@ class EV3Client:
 
             elapsed = time.monotonic() - tick_start
             if elapsed < period:
-                time.sleep(period - elapsed)
+                self._wakeup.wait(timeout=period - elapsed)
